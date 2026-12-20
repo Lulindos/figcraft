@@ -197,6 +197,12 @@ da versão web (`v<X.Y.Z>-legatia.<n>`) têm sufixo e o verificador de atualiza�
 - **Arquivos legíveis pelas versões antigas.** Desde a 0.20 o FigCraft grava camadas de instância e vetores repetidos num formato compacto
   que a 0.19 e a 0.17 não abrem. `crates/format/src/compact/encode.rs::READABLE_BY_OLDER` mantém a gravação no formato antigo (a leitura do
   novo funciona). Desligar só quando o time inteiro estiver na 0.21 ou mais nova.
+- **`figcraft-cli mcp` sem opções continua servindo.** O original passou a exigir `--automation-read-root` e `--automation-write-root`, o que
+  quebraria o conector `legatia-design-offline` já configurado nos apps de IA do time. Sem nenhuma opção, o nosso abre sem janela, confinado
+  às pastas da pessoa que existirem (`LegatIA Design`, Documentos, Downloads, Área de Trabalho, OneDrive) e sem rede (`own_folders`).
+- **Ao vivo entre versões.** Edição comum funciona entre 0.17, 0.19 e 0.21. Com o servidor na 0.17, quem cria animação na 0.21 cai; com o
+  servidor na 0.21, caem os que ainda estão na 0.17 ou na 0.19. O `figcraft-cli` que sobe o arquivo à sala precisa ser da 0.21: um antigo
+  perde a animação e a repetição ao abrir.
 - **Testes (20/12/2026):** craft-update 109, format 943 e render 403 passam. Em `figcraft-ui-egui`, 2.680 passam e 73 falham; com `app.rs`,
   `toolbar.rs`, `theme.rs`, `mirror_tests.rs` e `panels/layers.rs` do original, 70 das 73 passam (cor, medidas, orbe e Ctrl+L nossos). As
   ferramentas, as buscas, o quadro, o orbe e a aba Agente foram conferidos no app pelo canal de controle, com `FIGCRAFT_CONFIG_DIR` separado.

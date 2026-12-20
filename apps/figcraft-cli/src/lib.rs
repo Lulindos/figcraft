@@ -193,6 +193,15 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn(&std::path::Path) -> bool) -> CliResul
     if let Some(addr) = &a.attach {
         return Ok(McpPlan::Attach { addr: addr.clone(), timeout });
     }
+    // LegatIA: the team's AI apps start the offline connector as a bare `figcraft-cli mcp` (connect-ai.ps1 up to 0.19).
+    // `--headless` keeps upstream's rule and still needs both roots.
+    if !a.headless && a.roots.automation_read_root.is_empty() && a.roots.automation_write_root.is_empty() && a.automation_allow_servers.is_empty() {
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        let folders = home.map(|h| own_folders(std::path::Path::new(&h))).unwrap_or_default();
+        if !folders.is_empty() {
+            return figcraft_engine::file_access::Roots::new(&folders, &folders).map(McpPlan::Headless).map_err(CliError::Failed);
+        }
+    }
     // Every route needs both roots (rule 18); the window's only while its agent folders lie inside.
     let roots = mcp_roots(&a.roots, &a.automation_allow_servers)?;
     let config_dir = live::settings_dir();
@@ -259,6 +268,16 @@ fn attach_token(addr: &str, app: &craft_control::auth::App) -> Option<String> {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let loopback = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
     if loopback { app.client_token(port, None).map(|t| t.token) } else { app.env_token() }
+}
+
+/// LegatIA: where a bare `figcraft-cli mcp` may read and write: the folders people keep designs in, those that exist.
+fn own_folders(home: &std::path::Path) -> Vec<String> {
+    ["LegatIA Design", "Documents", "Downloads", "Desktop", "OneDrive"]
+        .iter()
+        .map(|f| home.join(f))
+        .filter(|f| f.is_dir())
+        .map(|f| f.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// The roots a headless MCP session is confined to: both kinds are required, and the servers in
@@ -408,8 +427,11 @@ mod mcp_roots_tests {
         let off = |_: &std::path::Path| false;
         let never = |_: &std::path::Path| -> bool { panic!("the switch decides nothing here") };
         for (read, write) in [(&[][..], &[][..]), (&["in"][..], &[][..]), (&[][..], &["out"][..])] {
-            assert!(matches!(mcp_plan(&args(None, false, read, write), &on), Err(CliError::Usage(_))), "allowed, {read:?} {write:?}");
-            assert!(matches!(mcp_plan(&args(None, false, read, write), &off), Err(CliError::Usage(_))));
+            // LegatIA: a bare `mcp` (no roots at all) serves the person's own folders, see `own_folders`.
+            if !(read.is_empty() && write.is_empty()) {
+                assert!(matches!(mcp_plan(&args(None, false, read, write), &on), Err(CliError::Usage(_))), "allowed, {read:?} {write:?}");
+                assert!(matches!(mcp_plan(&args(None, false, read, write), &off), Err(CliError::Usage(_))));
+            }
             assert!(matches!(mcp_plan(&args(None, true, read, write), &never), Err(CliError::Usage(_))), "--headless needs both roots");
         }
         assert!(matches!(mcp_plan(&args(Some("127.0.0.1:7979"), false, &[], &[]), &never), Ok(McpPlan::Attach { .. })));

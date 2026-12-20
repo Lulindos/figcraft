@@ -325,6 +325,9 @@ fn mcp_takes_the_window_route_once_agents_are_allowed_in_the_app() {
         command.env("FIGCRAFT_CONFIG_DIR", d).args(["mcp", "--when-closed", "error"]);
         if roots {
             command.arg("--automation-read-root").arg(&read).arg("--automation-write-root").arg(&write);
+        } else {
+            // LegatIA: a bare `mcp` serves the person's own folders; this home has none of them.
+            command.env("USERPROFILE", d).env("HOME", d);
         }
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         // A refused start may exit before reading: the write can then fail with a broken pipe.
@@ -364,8 +367,14 @@ fn mcp_over_stdio_confined_to_automation_roots() {
         std::fs::create_dir_all(d.join(sub)).unwrap();
     }
     let p = |rel: &str| d.join(rel).to_string_lossy().into_owned();
+    // LegatIA: a bare `mcp` serves the person's own folders, and only those; with none of them it is refused as upstream.
+    std::fs::create_dir_all(d.join("home").join("LegatIA Design")).unwrap();
+    for (home, code) in [("home", Some(0)), ("outside", Some(2))] {
+        let out = bin().arg("mcp").env("USERPROFILE", d.join(home)).env("HOME", d.join(home)).stdin(std::process::Stdio::null()).output().unwrap();
+        assert_eq!(out.status.code(), code, "{home}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stderr).contains("LegatIA Design"), home == "home");
+    }
     for args in [
-        vec!["mcp".to_owned()],
         vec!["mcp".to_owned(), "--automation-read-root".to_owned(), p("in")],
         vec!["mcp".to_owned(), "--automation-write-root".to_owned(), p("out")],
     ] {
