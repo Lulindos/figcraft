@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::keymap::Group::{self, *};
-use crate::keymap::{Context, GESTURES, KEYS, Platform, display, lookup, parse};
+use crate::keymap::{Context, GESTURES, KEYS, Platform, display, lookup_in, parse};
 use crate::params::id_of;
 use crate::vectoredit::VTool;
 
@@ -84,7 +84,7 @@ static ROWS: &[Row] = &[
     // Essential
     doc(Essential, "Open the actions menu", &["Cmd+K", "Cmd+/"], &[], Bound("app.actions"), "Cmd+/ is in the keyboard layout tables"),
     doc(Essential, "Open the keyboard shortcuts panel", &["Ctrl+Shift+?"], &[], Bound("help.shortcuts"), "Control on macOS too (Shift+Cmd+? is the system's Help search)"),
-    doc(Essential, "Show or hide the interface", &["Cmd+\\"], &[], Bound("view.toggleUi"), ""),
+    doc(Essential, "Show or hide the interface", &["Cmd+\\", "Cmd+."], &[], Bound("view.toggleUi"), "Cmd+. works too"),
     doc(Essential, "Find layers and text", &["Cmd+F"], &[], Bound("edit.findReplace"), ""),
     doc(Essential, "Chat at your cursor in a live session", &["/"], &[], Bound("collab.cursorChat"), ""),
     doc(Essential, "Sample a colour", &["I", "Ctrl+C"], &["I"], Bound("edit.pickColor"), "Control+C on macOS only (Ctrl+C copies elsewhere)"),
@@ -98,6 +98,7 @@ static ROWS: &[Row] = &[
     pin(Essential, "file.save", &["Cmd+S"], &[]),
     pin(Essential, "file.saveAs", &["Shift+Cmd+S"], &[]),
     pin(Essential, "file.close", &["Cmd+W"], &[]).reserved(BROWSER_TAB),
+    pin(Essential, "file.reopenClosed", &["Shift+Cmd+T"], &[]).reserved(BROWSER_TAB),
     // Tools
     doc(Tools, "Move tool", &["V"], &[], Bound("tool.move"), ""),
     doc(Tools, "Scale tool", &["K"], &[], Bound("tool.scale"), ""),
@@ -128,8 +129,10 @@ static ROWS: &[Row] = &[
     pin(Tools, "tool.marker", &["M"], &[]),
     pin(Tools, "tool.highlighter", &["U"], &[]),
     pin(Tools, "tool.eraser", &["E"], &[]),
-    pin(Tools, "tool.stamp", &["W"], &[]),
+    pin(Tools, "tool.tape", &["W"], &[]),
+    pin(Tools, "tool.codeBlock", &["`"], &[]),
     pin(Tools, "board.nextSticky", &["Shift+Cmd+Enter"], &[]),
+    pin(Tools, "board.mindMapAdd", &["Cmd+Enter"], &[]),
     // Vector edit mode
     doc(Selection, "Edit the selected shape's points", &["Enter"], &[], Bound("select.children"), "Enter on a shape edits it; on a frame or group it selects the children"),
     doc(Shape, "Vector edit: move", &["V"], &[], VectorTool(VTool::Move), ""),
@@ -158,6 +161,7 @@ static ROWS: &[Row] = &[
         "F6 works on Windows and Linux too; F6 and F8 need Fn on many Mac keyboards").reserved("browsers move to the address bar on F6 (web build)"),
     doc(View, "Move along the toolbar and the layer rows", &["ArrowRight"], &[], Gesture("Move along the toolbar or the layer rows"), ""),
     pin(View, "view.rulers", &["Shift+R"], &[]),
+    pin(View, "pref.liveDrag", &["Shift+Cmd+D"], &[]),
     pin(View, "view.comments", &["Shift+C"], &[]),
     pin(View, "view.design", &["Alt+8"], &[]),
     pin(View, "view.prototype", &["Alt+9"], &[]),
@@ -222,6 +226,8 @@ static ROWS: &[Row] = &[
     doc(Selection, "Select all", &["Cmd+A"], &[], Bound("select.all"), ""),
     doc(Selection, "Invert the selection", &["Shift+Cmd+A"], &[], Bound("select.inverse"), ""),
     doc(Selection, "Select matching layers", &["Alt+Cmd+A"], &["Ctrl+Alt+A"], Bound("select.matching"), ""),
+    doc(Selection, "Select matching layers across variants", &["Q"], &[], Bound("select.matchingVariants"),
+        "design files only (a layer inside a variant selected); on boards Q is the sticky tool"),
     doc(Selection, "Deselect", &["Escape"], &[], Bound("select.none"), "steps out of editing first"),
     doc(Selection, "Select the parent", &["Shift+Enter", "\\"], &[], Bound("select.parent"), ""),
     doc(Selection, "Next sibling", &["Tab"], &[], Bound("select.next"), ""),
@@ -256,6 +262,8 @@ static ROWS: &[Row] = &[
     pin(Edit, "edit.redo", &["Shift+Cmd+Z"], &[]),
     pin(Edit, "edit.cut", &["Cmd+X"], &[]),
     pin(Edit, "file.import", &["Shift+Cmd+I"], &[]),
+    pin(Edit, "edit.copyLink", &["Cmd+L"], &[]),
+    pin(Edit, "edit.copyAsSvg", &["Alt+Shift+Cmd+C"], &[]),
     // Transform
     doc(Transform, "Flip horizontally", &["Shift+H"], &[], Bound("object.flipH"), ""),
     doc(Transform, "Flip vertically", &["Shift+V"], &[], Bound("object.flipV"), ""),
@@ -291,6 +299,7 @@ static ROWS: &[Row] = &[
     doc(Components, "Detach an instance", &["Alt+Cmd+B"], &["Ctrl+Alt+B"], Bound("component.detach"), ""),
     doc(Components, "Go to the main component", &["Ctrl+Alt+Cmd+K"], &["Ctrl+Alt+Shift+K"], Bound("component.goToMain"), "was unbound"),
     doc(Components, "Quick insert", &["Shift+I"], &[], Bound("view.assets"), "opens the Assets panel's search"),
+    pin(Components, "component.multiEditVariants", &["Alt+Shift+Cmd+M"], &[]),
     // Prototype
     doc(Prototype, "Preview in the canvas", &["Shift+Space"], &[], Bound("proto.preview"), ""),
     doc(Prototype, "Present", &["Alt+Cmd+Enter"], &["Ctrl+Alt+Enter"], Bound("proto.present"), ""),
@@ -341,10 +350,11 @@ fn chord(p: Platform, spec: &str) -> (bool, bool, bool, bool, String) {
     (m.shift, m.alt, cmd, ctrl, k.to_ascii_uppercase())
 }
 
-/// The commands a chord fires on the canvas and while editing text.
-fn fires(p: Platform, spec: &str) -> [Option<&'static str>; 2] {
+/// The commands a chord fires on the canvas and while editing text, in a design file and on a
+/// board.
+fn fires(p: Platform, spec: &str) -> Vec<Option<&'static str>> {
     let (m, k) = parse(spec).unwrap_or_else(|| panic!("`{spec}` doesn't parse"));
-    [Context::Canvas, Context::Text].map(|c| lookup(p, c, k, m).map(|b| b.id))
+    [Context::Canvas, Context::Text].into_iter().flat_map(|c| [false, true].map(|board| lookup_in(p, c, board, k, m).map(|b| b.id))).collect()
 }
 
 /// Keys of gesture rows name a key, not a chord to look up.
@@ -417,7 +427,7 @@ fn counts_match_the_docs() {
     let reserved = documented.iter().filter(|r| !r.reserved.is_empty()).count();
     let pinned = ROWS.len() - documented.len();
     // docs/ui-parity.md quotes these.
-    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (137, 136, 1, 0, 2, 57));
+    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (138, 137, 1, 0, 2, 64));
 }
 
 #[test]

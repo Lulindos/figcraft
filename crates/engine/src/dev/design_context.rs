@@ -79,6 +79,9 @@ fn limits(n: &Node) -> Vec<Value> {
         if n.stroke.brush.is_some() {
             limit(&mut out, "brush", "CSS has no brush strokes");
         }
+        if n.stroke.dynamic.is_some() {
+            limit(&mut out, "dynamicStroke", "CSS has no hand-drawn strokes");
+        }
     }
     for p in n.fills.iter().chain(&n.strokes) {
         match &p.kind {
@@ -92,6 +95,7 @@ fn limits(n: &Node) -> Vec<Value> {
             EffectKind::Noise(_) => limit(&mut out, "effects", "CSS has no noise effect"),
             EffectKind::Texture(_) => limit(&mut out, "effects", "CSS has no roughened edge effect"),
             EffectKind::Glass(_) => limit(&mut out, "effects", "CSS has no curved glass effect"),
+            EffectKind::Shader(_) => limit(&mut out, "effects", "CSS has no generated pattern effect"),
             _ => {}
         }
     }
@@ -178,7 +182,14 @@ fn code(doc: &Document, id: NodeId) -> Vec<Value> {
         .filter_map(|l| {
             let lang = CodeLang::from_id(&l.language)?;
             let snippet = code_connect::connected_code(doc, id, lang, l)?;
-            Some(json!({"language": l.language, "importPath": l.import_path, "name": l.name, "code": snippet}))
+            // The snippet already holds the template and the values it maps.
+            let mut v = code_connect::link_fields(l);
+            if let Some(o) = v.as_object_mut() {
+                o.remove("template");
+                o.remove("values");
+            }
+            v["code"] = json!(snippet);
+            Some(v)
         })
         .collect()
 }
@@ -216,6 +227,14 @@ fn layer(doc: &Document, id: NodeId, depth: usize, cap: usize, used: &mut Used) 
     }
     if let Some(owner) = code_connect::owner(doc, id) {
         used.components.insert(owner);
+    }
+    // The link this instance or variant shows, which can be a variant's own rather than the set's
+    // listed under `components` (a component's own is in `explicit` already).
+    if matches!(n.kind, NodeKind::Instance { .. } | NodeKind::Component { .. }) {
+        let (_, url) = crate::components::component_docs(doc, id);
+        if !url.is_empty() && out.get("explicit").and_then(|e| e.get("docsUrl")).is_none() {
+            out.insert("docsUrl".into(), json!(url));
+        }
     }
     let connected = code(doc, id);
     // An instance built from a code component needs its call, not its layers.
@@ -349,13 +368,15 @@ fn components_json(doc: &Document, ids: &BTreeSet<NodeId>) -> Value {
     for id in ids {
         let Some(n) = doc.node(*id) else { continue };
         let mut v = json!({"name": n.name, "type": n.kind.type_name(), "properties": describe_props(doc, *id)["properties"]});
-        if let NodeKind::Component { description, .. } = &n.kind
-            && !description.is_empty()
-        {
+        let (description, docs_url) = crate::components::component_docs(doc, *id);
+        if !description.is_empty() {
             v["description"] = json!(description);
         }
+        if !docs_url.is_empty() {
+            v["docsUrl"] = json!(docs_url);
+        }
         if !n.code_links.is_empty() {
-            v["codeLinks"] = camel(serde_json::to_value(&n.code_links).unwrap_or(Value::Null));
+            v["codeLinks"] = json!(n.code_links.iter().map(code_connect::link_fields).collect::<Vec<_>>());
         }
         out.insert(id.to_string(), v);
     }
@@ -427,9 +448,12 @@ fn design_context(s: &mut Session, p: &Value) -> Result<Value> {
         }
         nodes.extend(layer(doc, *id, depth, cap, &mut used));
     }
-    let mut missing = vec![
-        json!({"what": "responsive behaviour", "why": "the file stores no breakpoints: sizes are as designed here, and constraints, sizing and annotations are all it says about other widths"}),
-    ];
+    // Only what the designer stated about other sizes; without it, the gap is named.
+    let responsive = crate::responsive::context(doc, &ids);
+    let mut missing = Vec::new();
+    if responsive["explicit"] != true {
+        missing.push(json!({"what": "responsive behaviour", "why": "the file stores no breakpoints: sizes are as designed here, and constraints, sizing and annotations are all it says about other widths"}));
+    }
     let (joined, complete) = referenced(doc, &used.variables, &used.styles, MAX_VARIABLES);
     let variables = variables_json(doc, &joined, &mut missing);
     let styles = styles_json(doc, &used.styles, &mut missing);
@@ -450,6 +474,7 @@ fn design_context(s: &mut Session, p: &Value) -> Result<Value> {
         "components": components,
         "fonts": fonts,
         "assets": assets,
+        "responsive": responsive,
         "missing": missing,
     });
     if used.left_out > 0 || used.cut_by_depth {
@@ -466,7 +491,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.designContext",
         "Design context",
-        "{ids? | id? (those layers), scope?: selection|page|document (default the selection, or the page with nothing selected), depth? (default 32), maxNodes? (default 2000)}  everything needed to build them, in one read  → {version, document, target {source, ids, layers}, nodes [{id, name, type, explicit, derived?, tokens?, unsupported? [{property, why}], code?, children?, childCount?}], variables, styles, components, fonts, assets, missing [{what, why}], truncated?}",
+        "{ids? | id? (those layers), scope?: selection|page|document (default the selection, or the page with nothing selected), depth? (default 32), maxNodes? (default 2000)}  everything needed to build them, in one read  → {version, document, target {source, ids, layers}, nodes [{id, name, type, explicit, derived?, tokens?, unsupported? [{property, why}], code?, children?, childCount?}], variables, styles, components, fonts, assets, responsive {explicit, versions, rules, truncated?}, missing [{what, why}], truncated?}",
         false,
         design_context
     )]

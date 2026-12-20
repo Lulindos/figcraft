@@ -269,7 +269,7 @@ fn contributors_in(ui: &mut egui::Ui, contributors: &[Contributor], total_commit
         }
         ui.separator();
         ui.label(RichText::new(tr("Sort")).color(t.text_secondary));
-        craft_ui::ComboBox::from_id_salt("credits_sort").selected_text(v.key.label().0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("credits_sort").selected_text(v.key.label().0).show_ui(ui, |ui| {
             for k in SortKey::ALL {
                 if ui.selectable_label(v.key == k, k.label().0).clicked() {
                     v.key = k;
@@ -487,7 +487,7 @@ fn header_cell(ui: &mut egui::Ui, t: &Tokens, label: &str, numeric: bool, sort: 
         } else {
             vec![c + egui::vec2(-h, -h * 0.6), c + egui::vec2(h, -h * 0.6), c + egui::vec2(0.0, h * 0.9)]
         };
-        ui.painter().add(egui::Shape::convex_polygon(pts, t.accent, egui::Stroke::NONE));
+        ui.painter().add(egui::Shape::convex_polygon(pts, crate::theme::accent_mark(t, t.panel), egui::Stroke::NONE));
     }
     let line = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 1.0), rect.max);
     ui.painter().rect_filled(line, 0.0, t.border);

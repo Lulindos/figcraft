@@ -1,7 +1,7 @@
 //! Padding bands follow the content box, including the frame's inside stroke.
 
-use egui::{Event, Rect, vec2};
-use figcraft_doc::NodeId;
+use egui::{Event, Pos2, Rect, Vec2, vec2};
+use figcraft_doc::{AutoLayout, NodeId};
 use figcraft_engine::{Session, params::id_of};
 use serde_json::json;
 
@@ -24,14 +24,15 @@ fn scene() -> (Ui, NodeId) {
     (Ui::new(s), f)
 }
 
-/// The four visible grips in paint order, without relying on the hit-test geometry.
+/// The four visible grips in paint order, without relying on the hit-test geometry: 4:1 bars in
+/// the grip colour, whatever size the zoom gives them.
 fn painted_grips(output: &egui::FullOutput) -> Vec<Rect> {
     crate::live_tests::flat(&output.shapes)
         .iter()
         .filter_map(|shape| match shape {
             egui::Shape::Rect(r)
                 if r.fill == super::PINK.gamma_multiply(0.6)
-                    && ((r.rect.width() == 16.0 && r.rect.height() == 4.0) || (r.rect.width() == 4.0 && r.rect.height() == 16.0)) =>
+                    && (r.rect.width().max(r.rect.height()) - 4.0 * r.rect.width().min(r.rect.height())).abs() < 1e-3 =>
             {
                 Some(r.rect)
             }
@@ -40,17 +41,17 @@ fn painted_grips(output: &egui::FullOutput) -> Vec<Rect> {
         .collect()
 }
 
-/// Even collapsed content boxes and reduced zoom leave each painted grip independently usable.
+/// Small frames, and frames the zoom makes small, leave each painted grip independently usable.
 #[test]
-fn tiny_frames_keep_every_painted_padding_grip_reachable() {
+fn small_frames_keep_every_painted_padding_grip_reachable() {
     for (width, height, zoom, stroke) in [
-        (300.0, 4.0, 1.0, 0.0),
-        (300.0, 6.0, 1.0, 0.0),
-        (300.0, 10.0, 1.0, 0.0),
-        (300.0, 20.0, 0.25, 0.0),
-        (300.0, 20.0, 1.0, 8.0),
-        (4.0, 200.0, 1.0, 0.0),
-        (4.0, 4.0, 0.25, 0.0),
+        (300.0, 24.0, 1.0, 0.0),
+        (300.0, 30.0, 1.0, 0.0),
+        (300.0, 30.0, 1.0, 8.0),
+        (300.0, 100.0, 0.25, 0.0),
+        (24.0, 200.0, 1.0, 0.0),
+        (24.0, 24.0, 1.0, 0.0),
+        (100.0, 100.0, 0.25, 0.0),
     ] {
         for side in 0_usize..4 {
             let (mut u, f) = scene();
@@ -81,26 +82,57 @@ fn tiny_frames_keep_every_painted_padding_grip_reachable() {
     }
 }
 
-/// A painted side grip wins over a neighbouring grip's enlarged, overlapping hit target.
+/// The grips follow the frame's size on screen: full size while it is large, smaller as zooming
+/// out shrinks it, and gone, with their targets and the gap bands, once they would cover it.
 #[test]
-fn overlapping_padding_targets_use_the_nearest_grip_for_hover_and_press() {
+fn padding_grips_shrink_with_the_zoom_and_hide_on_small_frames() {
+    let (mut u, f) = scene();
+    for _ in 0..2 {
+        u.app.run("shape.rectangle", json!({"parent": f, "width": 40, "height": 20}));
+    }
+    u.app.run("node.set", json!({"ids": [f], "props": {"gap": 100}}));
+    u.app.run("select.set", json!({"ids": [f]}));
+    // The frame is 300 x 200: its shorter side is 200 * zoom pixels on screen.
+    for (zoom, long) in [(2.0, Some(16.0)), (1.0, Some(16.0)), (0.24, Some(16.0)), (0.18, Some(12.0)), (0.15, Some(10.0)), (0.11, None), (0.02, None)]
+    {
+        u.app.session.ds_mut().unwrap().view.zoom = zoom;
+        let grips = painted_grips(&u.frame_output(vec![Event::PointerGone]));
+        match long {
+            Some(long) => {
+                assert_eq!(grips.len(), 4, "zoom {zoom}");
+                for (side, grip) in grips.iter().enumerate() {
+                    let size = if side.is_multiple_of(2) { vec2(long, long / 4.0) } else { vec2(long / 4.0, long) };
+                    assert!((grip.size() - size).length() < 1e-3, "zoom {zoom}, side {side}: {:?}", grip.size());
+                }
+            }
+            None => {
+                assert!(grips.is_empty(), "zoom {zoom}");
+                // Neither a padding grip nor the gap band takes a press.
+                let zones = al_zones(&u.app).unwrap();
+                for at in [zones.bands[0].1.center(), zones.gaps[0].rect.center()] {
+                    u.frame(vec![Event::PointerMoved(at)]);
+                    u.button(at, true);
+                    assert!(u.ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_none(), "zoom {zoom}");
+                    u.button(at, false);
+                    u.app.run("select.set", json!({"ids": [f]}));
+                }
+            }
+        }
+    }
+}
+
+/// Where the targets of two grips overlap, the grip nearest the pointer takes it.
+#[test]
+fn overlapping_padding_targets_use_the_nearest_grip() {
     let (mut u, f) = scene();
     u.app.run("node.set", json!({"ids": [f], "props": {"width": 4, "height": 4, "padding": 0, "strokeWeight": 0}}));
-    let grips = painted_grips(&u.frame_output(vec![Event::PointerGone]));
-    assert_eq!(grips.len(), 4);
+    let handles = super::padding_handles(&al_zones(&u.app).unwrap().bands, 1.0);
+    let grips: Vec<Rect> = handles.iter().map(|(side, r, _)| super::padding_grip(*side, *r, 1.0)).collect();
     // On the upper part of the right bar, also inside the top grip's larger hit target.
     let point = egui::pos2(grips[1].center().x - 1.0, grips[0].center().y + 5.0);
     assert!(grips[1].contains(point));
-    let handles = super::padding_handles(&al_zones(&u.app).unwrap().bands);
     assert_eq!(handles.iter().filter(|(_, r, _)| r.contains(point)).count(), 2);
-    let output = u.frame_output(vec![Event::PointerMoved(point)]);
-    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
-    let shapes = crate::live_tests::flat(&output.shapes);
-    assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r) if r.rect == grips[1] && r.fill == super::PINK)));
-    assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r) if r.rect == grips[0] && r.fill == super::PINK)));
-    u.button(point, true);
-    assert!(matches!(u.ctx.data(|d| d.get_temp::<Drag>(drag_id())), Some(Drag::Padding { side: 1, .. })));
-    u.button(point, false);
+    assert_eq!(super::padding_at(&handles, point).map(|(side, _, _)| side), Some(1));
 }
 
 #[test]
@@ -175,9 +207,7 @@ fn padding_drag_starts_only_on_the_central_handle_and_undoes_in_one_step() {
 
 #[test]
 fn every_padding_grip_has_a_resize_cursor_and_links_the_requested_sides() {
-    for modifiers in
-        [egui::Modifiers::NONE, egui::Modifiers::ALT, egui::Modifiers::SHIFT, egui::Modifiers { alt: true, shift: true, ..Default::default() }]
-    {
+    for modifiers in [egui::Modifiers::NONE, egui::Modifiers::ALT, egui::Modifiers { alt: true, shift: true, ..Default::default() }] {
         for side in 0..4 {
             let (mut u, f) = scene();
             let center = al_zones(&u.app).unwrap().bands[side].1.center();
@@ -197,7 +227,7 @@ fn every_padding_grip_has_a_resize_cursor_and_links_the_requested_sides() {
                 expected = [value; 4];
             } else {
                 expected[side] = value;
-                if modifiers.alt || modifiers.shift {
+                if modifiers.alt {
                     expected[(side + 2) % 4] = value;
                 }
             }
@@ -205,6 +235,39 @@ fn every_padding_grip_has_a_resize_cursor_and_links_the_requested_sides() {
             u.app.run("edit.undo", json!({}));
             assert_eq!(u.app.session.doc().unwrap().node(f).unwrap().layout.as_ref().unwrap().padding, [10.0, 20.0, 30.0, 40.0]);
         }
+    }
+}
+
+/// Shift snaps a dragged padding side or gap to multiples of the big nudge, leaving the other sides.
+#[test]
+fn shift_dragging_padding_and_gap_snaps_to_the_big_nudge() {
+    let (mut u, f) = scene();
+    for _ in 0..2 {
+        u.app.run("shape.rectangle", json!({"parent": f, "width": 40, "height": 20}));
+    }
+    u.app.run("select.set", json!({"ids": [f]}));
+    u.app.run("pref.nudge", json!({"big": 8}));
+    let big = u.app.session.prefs.nudge_big;
+    let zoom = u.app.session.ds().unwrap().view.zoom as f32;
+    let layout = |u: &Ui| u.app.session.doc().unwrap().node(f).unwrap().layout.clone().unwrap();
+    let zones = al_zones(&u.app).unwrap();
+    // Top padding grows downward, the horizontal gap rightward; 7 is past the nearest multiple below.
+    // Where to press, how far to drag, and the value that drag changes.
+    type Case = (Pos2, Vec2, fn(&AutoLayout) -> f64);
+    let cases: [Case; 2] = [(zones.bands[0].1.center(), vec2(0.0, 7.0), |l| l.padding[0]), (zones.gaps[0].rect.center(), vec2(7.0, 0.0), |l| l.gap)];
+    for (from, delta, value) in cases {
+        let before = layout(&u);
+        u.frame(vec![Event::PointerMoved(from)]);
+        u.button(from, true);
+        let to = from + delta * zoom;
+        u.frame_with(vec![Event::PointerMoved(to)], egui::Modifiers::SHIFT);
+        u.button(to, false);
+        let after = layout(&u);
+        let (old, new) = (value(&before), value(&after));
+        assert_eq!(new % big, 0.0, "snapped to a multiple of the big nudge");
+        assert_eq!(new, ((old + 7.0) / big).round() * big);
+        assert_ne!(new, old + 7.0);
+        assert_eq!(after.padding[1..], before.padding[1..], "Shift no longer links the opposite side");
     }
 }
 

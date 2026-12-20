@@ -1,5 +1,5 @@
 use super::hosting::{Open, spawn};
-use super::limits::{PerAddress, ip_key};
+use super::limits::{Counted, PerAddress, ip_key};
 use super::queue::{Blocks, HubIn, InFlight, Line, Out, wide_block};
 use super::{
     Arc, AtomicBool, AtomicUsize, Bucket, Bytes, ClientMsg, CloseCode, CloseFrame, Duplex, Duration, ErrorResponse, Instant, IpAddr, Message, Meter,
@@ -9,6 +9,9 @@ use super::{
 
 /// How long a closing connection waits for the peer to hang up.
 const LINGER: Duration = Duration::from_secs(2);
+
+/// How long the non-blocking accept loop sleeps when no connection is queued.
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
 
 /// Signals (cursor chat, spotlight) a client may send per second on average, and in a burst;
 /// beyond that they are dropped.
@@ -81,22 +84,28 @@ fn forwarded_for(req: &Request) -> Option<IpAddr> {
 #[derive(Clone)]
 pub(super) struct Shared {
     pub(super) per_address: PerAddress,
+    /// Connections per address still in their TLS and WebSocket handshakes (direct clients).
+    pub(super) handshaking: PerAddress,
     pub(super) queued: Arc<AtomicUsize>,
     pub(super) in_flight: InFlight,
     pub(super) blocks: Blocks,
     /// Bytes being read into messages, all connections together, and who is reading them.
     pub(super) reading: Arc<AtomicUsize>,
     pub(super) readers: Readers,
+    /// The TLS every connection must speak (an app hosting on the network), if any.
+    pub(super) tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 pub(super) fn accept(listener: &TcpListener, hub: &Sender<HubIn>, stop: &AtomicBool, open: &Arc<AtomicUsize>, limits: NetLimits, shared: Shared) {
     let mut next = 0u64;
-    for stream in listener.incoming() {
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        let stream = match stream {
-            Ok(s) => s,
+    while !stop.load(Ordering::SeqCst) {
+        let (stream, from) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_POLL);
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 // Out of sockets or similar: don't spin.
                 log::warn!("live session: accept failed: {e}");
@@ -104,15 +113,39 @@ pub(super) fn accept(listener: &TcpListener, hub: &Sender<HubIn>, stop: &AtomicB
                 continue;
             }
         };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        // Accepted sockets inherit O_NONBLOCK from the listener on BSD/macOS; `serve` uses
+        // blocking reads and writes with explicit timeouts.
+        if let Err(e) = stream.set_nonblocking(false) {
+            log::warn!("live session: can't set accepted socket blocking: {e}");
+            continue;
+        }
         if open.load(Ordering::Relaxed) >= limits.max_connections {
             log::info!("live session: too many connections; refusing one");
             continue;
         }
+        // A client that connects directly may have only its share of connections in the TLS and
+        // WebSocket handshakes at once, so one address can't hold every slot with handshakes it
+        // never finishes. (Behind the trusted proxy the client's address is known only after the
+        // handshake.)
+        let peer = from.ip().to_canonical();
+        let handshaking = if limits.trusted_proxy.is_some_and(|p| p.contains(peer)) {
+            None
+        } else {
+            let ip = ip_key(peer);
+            let Some(counted) = shared.handshaking.enter_all(ip, limits.max_per_address, limits.max_connections) else {
+                log::info!("event=refused ip={ip} reason=connections_per_address");
+                continue;
+            };
+            Some(counted)
+        };
         open.fetch_add(1, Ordering::Relaxed);
         let guard = Open(open.clone());
         next += 1;
         let (conn, hub, shared) = (next, hub.clone(), shared.clone());
-        if let Err(e) = spawn("live-conn", move || serve(stream, conn, &hub, limits, guard, &shared)) {
+        if let Err(e) = spawn("live-conn", move || serve(stream, conn, &hub, limits, guard, handshaking, &shared)) {
             log::warn!("live session: can't start a connection thread: {e}");
         }
     }
@@ -188,19 +221,43 @@ fn too_large(max: usize) -> String {
     }
 }
 
-/// One connection's reader (the writer runs on its own thread).
-fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimits, open: Open, shared: &Shared) {
+/// One connection's reader (the writer runs on its own thread). `handshaking` counts it in its
+/// address's handshakes until the WebSocket handshake is done.
+fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimits, open: Open, handshaking: Option<Vec<Counted>>, shared: &Shared) {
     let _ = stream.set_nodelay(true);
     let hello_deadline = Instant::now() + limits.hello_timeout;
     if stream.set_read_timeout(Some(limits.hello_timeout)).is_err() || stream.set_write_timeout(Some(limits.write_timeout)).is_err() {
         return;
     }
-    if health_check(&mut stream, Instant::now() + limits.hello_timeout) {
-        return;
-    }
-    let Ok(peer) = stream.peer_addr().map(|a| a.ip().to_canonical()) else { return };
-    let proxied = limits.trusted_proxy.is_some_and(|p| p.to_canonical() == peer);
-    let Ok((mut rd, wr, sock)) = Duplex::split(stream, None) else { return };
+    // Over TLS everything is inside it (an uptime check too, which then isn't answered in the
+    // clear): the handshake comes first, by the hello's deadline.
+    let tls = match &shared.tls {
+        Some(cfg) => match crate::tls::accept(&stream, cfg.clone(), hello_deadline) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::debug!("live session: TLS handshake failed: {e}");
+                shutdown(&stream);
+                return;
+            }
+        },
+        None if health_check(&mut stream, Instant::now() + limits.hello_timeout) => return,
+        None => None,
+    };
+    let peer = match stream.peer_addr() {
+        Ok(a) => a.ip().to_canonical(),
+        Err(e) => {
+            log::debug!("live session: no peer address: {e}");
+            return;
+        }
+    };
+    let proxied = limits.trusted_proxy.is_some_and(|p| p.contains(peer));
+    let (mut rd, wr, sock) = match Duplex::split(stream, tls) {
+        Ok(parts) => parts,
+        Err(e) => {
+            log::debug!("live session: could not split the connection: {e}");
+            return;
+        }
+    };
     // The handshake and the hello must be in by the deadline, however slowly they trickle in.
     rd.read_until(Some(hello_deadline));
     let cfg = config(limits.max_client_message);
@@ -221,6 +278,7 @@ fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimit
             return;
         }
     };
+    drop(handshaking);
     if proxied && forwarded.is_none() {
         log::debug!("live session: connection {conn} came through the proxy without X-Forwarded-For");
     }

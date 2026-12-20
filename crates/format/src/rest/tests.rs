@@ -200,6 +200,7 @@ fn image_filter_tint_turns_magenta_positive_into_native_green_positive() {
         let PaintKind::Image(image) = &named(&doc, name).fills[0].kind else { panic!("{name} is not an image fill") };
         image
     };
+    assert_eq!(image("Magenta").filters.model, figcraft_doc::color::ImageFilterModel::DesignApi);
     // The same sign as a `.fig` import (`fig::tests::image_filters`).
     assert!(close(f64::from(image("Magenta").filters.tint), -0.75));
     assert!(close(f64::from(image("Green").filters.tint), 0.5));
@@ -326,7 +327,7 @@ fn text_styles_and_runs() {
          "style": {"fontFamily": "Inter", "fontPostScriptName": "Inter-Regular", "fontStyle": "Regular", "fontWeight": 400, "fontSize": 24,
                    "lineHeightPx": 29, "lineHeightUnit": "INTRINSIC_%", "letterSpacing": 0, "textAlignHorizontal": "CENTER",
                    "textAlignVertical": "CENTER", "textAutoResize": "HEIGHT", "textCase": "UPPER", "textDecoration": "UNDERLINE",
-                   "paragraphSpacing": 8, "paragraphIndent": 4, "leadingTrim": "CAP_HEIGHT", "openTypeFlags": {"LIGA": 0, "ss01": 1}},
+                   "paragraphSpacing": 8, "paragraphIndent": 4, "leadingTrim": "CAP_HEIGHT", "opentypeFlags": {"LIGA": 0, "ss01": 1}},
          // UTF-16 code units: the emoji takes two.
          "characterStyleOverrides": [0, 1, 1, 2],
          "styleOverrideTable": {"1": {"fontWeight": 700}, "2": {"fills": [solid(1.0, 0.0, 0.0)], "hyperlink": {"type": "URL", "url": "https://example.com"}}},

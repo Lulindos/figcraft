@@ -9,6 +9,14 @@ pub enum RightTab {
 pub enum LeftTab {
     File,
     Assets,
+    /// The plugin panels docked in the sidebar (shown only while one is open).
+    Plugins,
+    /// The agent's conversation, filling the panel (desktop builds).
+    Agent,
+    /// The downloaded icon libraries (desktop builds).
+    Icons,
+    /// More shapes: the sets of board shapes to search and place (on boards).
+    Shapes,
 }
 
 /// The window's title bar.

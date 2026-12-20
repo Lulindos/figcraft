@@ -134,7 +134,11 @@ pub fn set_size(doc: &mut Document, id: NodeId, w: f64, h: f64) {
     let sy = if oh > 1e-9 { h / oh } else { 1.0 };
     match &mut n.kind {
         NodeKind::Vector { network } => network.scale(sx, sy),
-        NodeKind::Text(figcraft_doc::TextData { path: Some(tp), .. }) => tp.scale(sx, sy),
+        NodeKind::Text(t) if t.path.is_some() => {
+            if let Some(tp) = &mut t.path {
+                tp.scale(sx, sy);
+            }
+        }
         _ => {}
     }
     n.width = w;
@@ -257,6 +261,15 @@ pub fn insets(f: &figcraft_doc::Node, al: &AutoLayout) -> (f64, f64, f64, f64) {
     (pt + st, pr + sr, pb + sb, pl + sl)
 }
 
+/// An auto layout frame's size along one axis, its own min/max applied. A hugging axis is never
+/// smaller than the padding (`pads`, an included inside stroke counted) it wraps. A fixed or
+/// filling axis keeps the size it was given whatever its padding, and content that does not fit
+/// overflows: a 37 px band with 30 px padding top and bottom stays 37 px, as a `.fig` saves it.
+fn frame_axis(v: f64, min: Option<f64>, max: Option<f64>, pads: f64, hug: bool) -> f64 {
+    let v = clamp_size(v, min, max);
+    if hug { v.max(pads) } else { v }
+}
+
 /// Where the first child starts and the step between children along the main axis, from the
 /// free space (`inner` minus the children's total size). Auto gaps share the free space and never
 /// go below 0; a single child of "space between" sits at the start.
@@ -368,6 +381,31 @@ struct Item {
     baseline: Option<f64>,
     /// Baseline alignment: offset from the line's top (computed per line).
     base_off: f64,
+    /// A layer with its aspect ratio locked that fills one axis and is fixed on the other: its
+    /// cross size over its main size, so the fixed side follows the filled one. `None` otherwise,
+    /// and in a wrapping flow (where a changed cross size would move the next lines).
+    locked_cross_per_main: Option<f64>,
+}
+
+impl Item {
+    /// The cross size for a child filling the main axis at `main`: at the locked ratio when it
+    /// has one, else `cross`. A main size of zero leaves `cross` alone rather than shrink the
+    /// layer to nothing.
+    fn cross_for_main(&self, main: f64, cross: f64) -> f64 {
+        match self.locked_cross_per_main {
+            Some(r) if self.fill_main && !self.fill_cross && main > 0.0 => clamp_size(main * r, self.min_cross, self.max_cross),
+            _ => cross,
+        }
+    }
+
+    /// The main size for a child filling the cross axis at `cross`: at the locked ratio when it
+    /// has one, else `main`. A cross size of zero leaves `main` alone.
+    fn main_for_cross(&self, cross: f64, main: f64) -> f64 {
+        match self.locked_cross_per_main {
+            Some(r) if self.fill_cross && !self.fill_main && cross > 0.0 => clamp_size(cross / r, self.min_main, self.max_main),
+            _ => main,
+        }
+    }
 }
 
 /// Split flow items into lines, preserving a single empty line when wrapping is off.
@@ -446,7 +484,7 @@ fn align_flow_lines(items: &[Item], extents: &mut [(f64, f64)], al: &AutoLayout,
 }
 
 /// Collect the size and sizing constraints of the children in flow order.
-fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool, cross_fill_off: bool) -> Vec<Item> {
+fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool, cross_fill_off: bool, wraps: bool) -> Vec<Item> {
     let mut items = Vec::with_capacity(kids.len());
     for child in kids {
         let Some(node) = doc.node(*child) else { continue };
@@ -459,6 +497,22 @@ fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool,
             let (pt, pr, pb, pl) = insets(node, al);
             if horizontal { pl + pr } else { pt + pb }
         });
+        let (main, cross) = if horizontal { (w, h) } else { (h, w) };
+        let (fill_main, fill_cross) = (sm == Sizing::Fill && !hug_main, sc == Sizing::Fill && !cross_fill_off);
+        let one_axis_fills_the_other_is_fixed = (fill_main && sc == Sizing::Fixed) || (fill_cross && sm == Sizing::Fixed);
+        // Layout gives a child its bounding box but sets its own width and height: the ratio holds
+        // only when the two agree, which a rotation (other than a half turn) breaks.
+        let [_, skew_y, skew_x, _, _, _] = node.transform.as_coeffs();
+        let unrotated = skew_y.abs() < 1e-9 && skew_x.abs() < 1e-9;
+        let locked_cross_per_main = (node.constrain_proportions
+            && one_axis_fills_the_other_is_fixed
+            && unrotated
+            && !wraps
+            && !matches!(node.kind, NodeKind::Text(_))
+            && main > 0.0
+            && cross > 0.0)
+            .then(|| cross / main)
+            .filter(|r| r.is_finite());
         items.push(Item {
             id: *child,
             main: if horizontal { w } else { h },
@@ -476,6 +530,7 @@ fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool,
             inset_main,
             baseline: None,
             base_off: 0.0,
+            locked_cross_per_main,
         });
     }
     items
@@ -504,7 +559,8 @@ fn stretch_fill_across_hug_line(
     let mut main_changed = false;
     for it in items.iter_mut().filter(|it| it.fill_cross) {
         let cross = clamp_size(line_cross, it.min_cross, it.max_cross);
-        let (w, h) = if horizontal { (it.main, cross) } else { (cross, it.main) };
+        let main = it.main_for_cross(cross, it.main);
+        let (w, h) = if horizontal { (main, cross) } else { (cross, main) };
         resize_child(doc, it.id, w, h, m);
         let (w, h) = outer_size(doc, it.id);
         let (main, cross) = if horizontal { (w, h) } else { (h, w) };
@@ -517,6 +573,7 @@ fn stretch_fill_across_hug_line(
 /// Resize a child that fills the main axis to its distributed main size and the given cross size,
 /// and take the size it ends up with across (wrapped text, a hugging frame).
 fn resize_fill_main_item(doc: &mut Document, it: &mut Item, cross: f64, horizontal: bool, m: &dyn Measure) {
+    let cross = it.cross_for_main(it.main, cross);
     let (w, h) = if horizontal { (it.main, cross) } else { (cross, it.main) };
     resize_child(doc, it.id, w, h, m);
     let (w, h) = outer_size(doc, it.id);
@@ -621,10 +678,10 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     let horizontal = matches!(al.mode, LayoutMode::Horizontal);
     let (hug_w, hug_h) = (f.child_layout.sizing_h == Sizing::Hug, f.child_layout.sizing_v == Sizing::Hug);
     let (ow, oh) = (f.width, f.height);
-    // The frame's own min/max apply whatever its sizing; it is never smaller than its padding.
+    // The frame's own min/max apply whatever its sizing (`frame_axis`).
     let fcl = f.child_layout.clone();
     let (pt, pr, pb, pl) = insets(f, &al);
-    let (fw, fh) = (clamp_size(ow, fcl.min_w, fcl.max_w).max(pl + pr), clamp_size(oh, fcl.min_h, fcl.max_h).max(pt + pb));
+    let (fw, fh) = (frame_axis(ow, fcl.min_w, fcl.max_w, pl + pr, hug_w), frame_axis(oh, fcl.min_h, fcl.max_h, pt + pb, hug_h));
     let kids = flow_children(doc, frame);
 
     // Text children refresh their natural size, then every child honours its min/max.
@@ -647,7 +704,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     let gap = finite_or_zero(al.gap);
     let auto_gap = al.main_align.is_auto_gap();
     let wraps = al.wrap && !hug_main;
-    let mut items = flow_items(doc, &kids, horizontal, hug_main, hug_cross && wraps);
+    let mut items = flow_items(doc, &kids, horizontal, hug_main, hug_cross && wraps, wraps);
 
     // Fill across a single line of a frame that doesn't hug that axis: the size is the frame's
     // inner cross size, known up front. Resize those children first, so text that wraps (or a
@@ -656,7 +713,8 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     if !wraps && !hug_cross {
         for it in items.iter_mut().filter(|it| it.fill_cross && !it.fill_main) {
             let cross = clamp_size(inner_cross_fixed, it.min_cross, it.max_cross);
-            let (w, h) = if horizontal { (it.main, cross) } else { (cross, it.main) };
+            let main = it.main_for_cross(cross, it.main);
+            let (w, h) = if horizontal { (main, cross) } else { (cross, main) };
             resize_child(doc, it.id, w, h, m);
             let (w, h) = outer_size(doc, it.id);
             it.main = if horizontal { w } else { h };
@@ -715,7 +773,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
             nw = v;
         }
     }
-    let (nw, nh) = (clamp_size(nw, fcl.min_w, fcl.max_w).max(pl + pr), clamp_size(nh, fcl.min_h, fcl.max_h).max(pt + pb));
+    let (nw, nh) = (frame_axis(nw, fcl.min_w, fcl.max_w, pl + pr, hug_w), frame_axis(nh, fcl.min_h, fcl.max_h, pt + pb, hug_h));
     set_size(doc, frame, nw, nh);
     apply_constraints(doc, frame, ow, oh);
     let inner_main = if horizontal { nw - pl - pr } else { nh - pt - pb };
@@ -1057,8 +1115,8 @@ pub fn grid_geometry(doc: &Document, frame: NodeId) -> Option<GridGeometry> {
         columns: track_ranges(pl, &col_w, gx),
         rows: track_ranges(pt, &row_h, gy),
         cells,
-        width: clamp_size(width, cl.min_w, cl.max_w).max(pl + pr),
-        height: clamp_size(height, cl.min_h, cl.max_h).max(pt + pb),
+        width: frame_axis(width, cl.min_w, cl.max_w, pl + pr, hug_w),
+        height: frame_axis(height, cl.min_h, cl.max_h, pt + pb, hug_h),
     })
 }
 
@@ -1067,11 +1125,9 @@ fn layout_grid(doc: &mut Document, frame: NodeId, al: &AutoLayout, m: &dyn Measu
     let (fw, fh) = (f.width, f.height);
     let fcl = f.child_layout.clone();
     let (hug_w, hug_h) = (fcl.sizing_h == Sizing::Hug, fcl.sizing_v == Sizing::Hug);
-    // A fixed axis takes its own min/max (and the padding floor) first, so the tracks see the
-    // final size.
-    let (pt, pr, pb, pl) = insets(f, al);
-    let w = if hug_w { fw } else { clamp_size(fw, fcl.min_w, fcl.max_w).max(pl + pr) };
-    let h = if hug_h { fh } else { clamp_size(fh, fcl.min_h, fcl.max_h).max(pt + pb) };
+    // A fixed axis takes its own min/max first, so the tracks see the final size.
+    let w = if hug_w { fw } else { clamp_size(fw, fcl.min_w, fcl.max_w) };
+    let h = if hug_h { fh } else { clamp_size(fh, fcl.min_h, fcl.max_h) };
     set_size(doc, frame, w, h);
     let Some(g) = grid_geometry(doc, frame) else { return };
     // Fill-width children take their column width before the rows are sized, so text that wraps
@@ -1290,6 +1346,14 @@ pub fn grid_lines(g: &LayoutGrid, w: f64, h: f64) -> Vec<Rect> {
         }
     }
     out
+}
+
+/// Whether the columns or rows of layout grid `g` draw as outlines rather than filled: those whose
+/// colour is fully opaque, so a grid set to a solid colour leaves the artwork under it visible (a
+/// stretched row and column at 100% would otherwise cover the frame). A square grid always draws
+/// lines.
+pub fn grid_outlined(g: &LayoutGrid) -> bool {
+    g.kind != GridKind::Grid && g.color.a >= 1.0
 }
 
 /// Whether a frame's layout grids apply: they don't show (or snap) on a frame turned off 0°.

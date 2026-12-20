@@ -44,22 +44,195 @@ pub(crate) fn preview_blend(app: &mut FigApp, ctx: &egui::Context, ids: &[NodeId
 /// (else its 600 px default area width) and keeps the size measured; rows ([`menu_row`]) take the
 /// larger of that width and their content, so the menu fits its content. Chain `.width(w)` for a
 /// menu at least `w` wide.
-pub fn menu_popup(anchor: &egui::Response) -> egui::Popup<'static> {
-    egui::Popup::menu(anchor).width(anchor.rect.width().max(MENU_MIN_W)).style(menu_style)
+pub fn menu_popup(anchor: &egui::Response) -> Menu {
+    Menu(egui::Popup::menu(anchor).width(anchor.rect.width().max(MENU_MIN_W)).style(menu_style))
 }
 
 /// A context menu (secondary click on `resp`) sized like [`menu_popup`].
-pub fn context_popup(resp: &egui::Response) -> egui::Popup<'static> {
-    egui::Popup::context_menu(resp).width(MENU_MIN_W).style(menu_style)
+pub fn context_popup(resp: &egui::Response) -> Menu {
+    Menu(egui::Popup::context_menu(resp).width(MENU_MIN_W).style(menu_style))
+}
+
+/// A context menu like [`context_popup`] that `open` also opens from the keyboard (Shift+F10):
+/// then it hangs below `resp`, as there is no pointer press to place it at.
+pub fn context_popup_or_keys(resp: &egui::Response, open: bool) -> Menu {
+    let keyed = egui::Popup::default_response_id(resp).with("opened_by_keys");
+    let clicked = resp.secondary_clicked();
+    if clicked {
+        resp.ctx.data_mut(|d| d.remove::<bool>(keyed));
+    } else if open {
+        resp.ctx.data_mut(|d| d.insert_temp(keyed, true));
+    }
+    let by_keys = resp.ctx.data(|d| d.get_temp::<bool>(keyed)).unwrap_or(false);
+    let set = (clicked || open).then_some(egui::SetOpenCommand::Bool(true));
+    let popup = egui::Popup::menu(resp).width(MENU_MIN_W).style(menu_style).open_memory(set);
+    Menu(if by_keys { popup } else { popup.at_pointer_fixed() })
 }
 
 /// A context menu for a property row: a secondary click anywhere over `rect` opens it, even over
 /// the row's fields (which would otherwise take the click), like the incumbent's row menus.
-pub(super) fn row_context_menu(ui: &Ui, rect: Rect, id: Id) -> egui::Popup<'static> {
+pub(super) fn row_context_menu(ui: &Ui, rect: Rect, id: Id) -> Menu {
     let resp = ui.interact(rect, id, Sense::hover());
     let open = ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.secondary_clicked());
     let at_pointer = egui::Popup::menu(&resp).width(MENU_MIN_W).style(menu_style).at_pointer_fixed();
-    at_pointer.open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
+    Menu(at_pointer.open_memory(open.then_some(egui::SetOpenCommand::Bool(true))))
+}
+
+/// The gap a menu taller than the window keeps from the window's top and bottom edges.
+const MENU_WINDOW_GAP: f32 = 8.0;
+
+/// A popup menu ([`menu_popup`], [`context_popup`]) whose rows scroll when it would be taller
+/// than the window. egui keeps a popup inside the window by moving it, but one taller than the
+/// window runs off its edge, and rows past it can't be reached.
+#[must_use]
+pub struct Menu(egui::Popup<'static>);
+
+impl Menu {
+    /// At least `width` wide.
+    pub fn width(self, width: f32) -> Self {
+        Self(self.0.width(width))
+    }
+
+    /// Open and closed under `id` instead of the anchor's.
+    pub fn id(self, id: Id) -> Self {
+        Self(self.0.id(id))
+    }
+
+    /// Opened from the keyboard (Shift+F10 or the Menu key on its anchor): open now, below
+    /// `anchor` instead of at the pointer, which may be anywhere.
+    pub fn open_below(self, open: bool, anchor: Rect) -> Self {
+        let set = open.then_some(egui::SetOpenCommand::Bool(true));
+        Self(self.0.open_memory(set).anchor(anchor).align(egui::RectAlign::BOTTOM_START))
+    }
+
+    pub fn close_behavior(self, behavior: egui::PopupCloseBehavior) -> Self {
+        Self(self.0.close_behavior(behavior))
+    }
+
+    /// Where the menu may go when its first placement doesn't fit, in order.
+    pub fn align_alternatives(self, alternatives: &'static [egui::RectAlign]) -> Self {
+        Self(self.0.align_alternatives(alternatives))
+    }
+
+    /// Show the menu while it is open. Its rows `content` scroll with the wheel or the scroll bar
+    /// once they were taller than the window last frame, as the main menu's do (#2217); a menu
+    /// that fits is laid out as it is, so it still grows with its rows (a scroll area in a popup
+    /// would keep the popup's last height). A click on the scroll bar scrolls and leaves the menu
+    /// open. The rows have the same ids scrolling or not, so the row the keyboard is on keeps it
+    /// when the window's height changes which of the two the menu does.
+    pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
+        let rows = self.0.get_id().with("menu_rows");
+        let bar_key = rows.with("scroll_bar");
+        let ctx = self.0.ctx().clone();
+        let bar_clicked = ctx.data(|d| d.get_temp::<Id>(bar_key)).is_some_and(|bar| ctx.interaction_snapshot(|i| i.clicked == Some(bar)));
+        let popup = if bar_clicked { self.0.close_behavior(egui::PopupCloseBehavior::IgnoreClicks) } else { self.0 };
+        popup.show(|ui| fitted(ui, rows, bar_key, content))
+    }
+}
+
+/// A menu's rows `content`, under the id `rows`: they scroll once they were taller than the window
+/// last frame. The scroll bar's id is kept under `bar_key`.
+fn fitted<R>(ui: &mut Ui, rows: Id, bar_key: Id, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let rows_ui = egui::UiBuilder::new().scope_id(rows);
+    let window = ui.ctx().content_rect().height();
+    let max_height = (window - ui.style().spacing.menu_margin.sum().y - 2.0 * MENU_WINDOW_GAP).max(0.0);
+    let rows_height = ui.scope_id().with("menu_rows_height");
+    let last = ui.data(|d| d.get_temp::<f32>(rows_height)).unwrap_or(0.0);
+    let (inner, height) = if last > max_height {
+        let out = egui::ScrollArea::vertical()
+            .id_salt("menu_rows")
+            .max_height(max_height)
+            .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL | egui::scroll_area::ScrollSource::SCROLL_BAR)
+            .show(ui, |ui| ui.scope_builder(rows_ui, content).inner);
+        // egui's id for a scroll area's vertical bar (a test in `menu_scroll_tests` clicks it).
+        ui.data_mut(|d| d.insert_temp(bar_key, out.id.with(1_usize)));
+        (out.inner, out.content_size.y)
+    } else {
+        let inner = ui.scope_builder(rows_ui, content).inner;
+        let height = ui.min_rect().height();
+        if height > max_height {
+            ui.ctx().request_repaint();
+        }
+        (inner, height)
+    };
+    ui.data_mut(|d| d.insert_temp(rows_height, height));
+    inner
+}
+
+/// The context menu of a row the keyboard can be on, `resp` (its visible part `rect`): a secondary
+/// click opens it at the pointer, and Shift+F10 or the Menu key with the row focused opens it below
+/// the row, its first item focused. Returns whether the row should get the keyboard back: a menu
+/// the keyboard opened closed, other than by a click elsewhere. For a window the app's own keyboard
+/// navigation leaves alone (`a11y::blocked`), which does this for other menus.
+pub(crate) fn row_menu(resp: &egui::Response, rect: Rect, content: impl FnOnce(&mut Ui)) -> bool {
+    let ctx = &resp.ctx;
+    // Set while a menu the keyboard opened is open: whether its first item has had the focus.
+    let key = resp.id.with("row_menu_entered");
+    let pressed = resp.has_focus().then(|| a11y::binding_pressed(ctx, &["view.contextMenu"])).flatten();
+    if let Some((_, k, m)) = pressed {
+        ctx.input_mut(|i| i.consume_key(m, k));
+        ctx.data_mut(|d| d.insert_temp(key, false));
+    } else if resp.secondary_clicked() {
+        ctx.data_mut(|d| d.remove::<bool>(key));
+    }
+    let entered = ctx.data(|d| d.get_temp::<bool>(key));
+    let mut menu = context_popup(resp);
+    if entered.is_some() {
+        menu = menu.open_below(pressed.is_some(), rect);
+    }
+    let Some(shown) = menu.show(content) else {
+        ctx.data_mut(|d| d.remove::<bool>(key));
+        return false;
+    };
+    if shown.response.should_close() {
+        // A submenu is a layer of its own: a click in it isn't one elsewhere.
+        let in_submenu = ctx.data(|d| d.get_temp(submenu_clicked())) == Some(ctx.cumulative_pass_nr());
+        // This Escape closed the menu: what is behind it leaves it alone.
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        ctx.data_mut(|d| d.remove::<bool>(key));
+        return entered.is_some() && (in_submenu || !shown.response.clicked_elsewhere());
+    }
+    if entered == Some(false) {
+        if let Some(first) = a11y::first_in(ctx, shown.response.layer_id) {
+            ctx.memory_mut(|m| m.request_focus(first));
+            ctx.data_mut(|d| d.insert_temp(key, true));
+        }
+        ctx.request_repaint();
+    }
+    false
+}
+
+/// A popup menu's item that opens a submenu of `content` beside it, on hover, a click, Enter or the
+/// arrow keys (egui's own submenu, so it needs no keyboard navigation of the app's). `ui.close()`
+/// in it closes the whole menu.
+pub(crate) fn submenu(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
+    const CHEVRON: f32 = 12.0;
+    let rtl = crate::widgets::rtl(ui);
+    let resp = menu_row(ui, label, "", CHEVRON, |p, r, col| {
+        let x = if rtl { r.min.x + MENU_PAD } else { r.max.x - MENU_PAD - CHEVRON };
+        let at = Rect::from_min_size(pos2(x, r.center().y - CHEVRON / 2.0), vec2(CHEVRON, CHEVRON));
+        crate::icons::paint(p, at, if rtl { crate::icons::Icon::ChevronLeft } else { crate::icons::Icon::ChevronRight }, col);
+    });
+    let id = egui::containers::menu::SubMenu::id_from_widget_id(resp.id);
+    // A click on the scroll bar of a tall submenu leaves it open; its items close it.
+    let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).style(menu_style);
+    let shown = egui::containers::menu::SubMenu::new().config(config).show(ui, &resp, |ui| {
+        // Measured from the width [`menu_popup`] measures from, so it fits its widest item too.
+        if ui.is_sizing_pass() {
+            ui.set_max_width(MENU_MIN_W);
+        }
+        fitted(ui, id.with("menu_rows"), id.with("scroll_bar"), content);
+    });
+    if shown.as_ref().is_some_and(|s| ui.input(|i| i.pointer.any_click()) && !s.response.clicked_elsewhere()) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(submenu_clicked(), pass));
+    }
+    a11y::submenu(&resp, label, shown.is_some());
+}
+
+/// Where [`submenu`] keeps the pass in which a click last landed in one, for [`row_menu`].
+fn submenu_clicked() -> Id {
+    Id::unique("figcraft_submenu_clicked")
 }
 
 pub fn menu_item(ui: &mut Ui, label: &str, shortcut: &str) -> bool {
@@ -107,8 +280,12 @@ fn lit_row(
     let w = ui.available_width().max(menu_row_width(lead + text.size().x, trail).ceil());
     let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     a11y::menu_item(&resp, label, shortcut, None);
-    // The keyboard's item is highlighted like the hovered one.
+    // The keyboard's item is highlighted like the hovered one, and scrolled into view in a menu
+    // taller than its room.
     a11y::own_focus(&resp);
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     let hovered = lit || resp.hovered() || resp.has_focus();
     if hovered {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
@@ -116,12 +293,23 @@ fn lit_row(
     // These menus sit on the theme's popup fill (white in the light theme), not on the dark
     // `t.menu` of the menu bar: the theme's text, white only on the green highlight (#972).
     let col = if hovered { t.menu_text } else { t.text };
-    ui.painter().galley(pos2(r.min.x + MENU_PAD + lead, r.center().y - text.size().y / 2.0), text, col);
-    if let Some(k) = keys {
-        let at = pos2(r.max.x - MENU_PAD - k.size().x, r.center().y - k.size().y / 2.0);
-        ui.painter().galley(at, k, if hovered { t.menu_text } else { t.text_secondary });
+    let rtl = crate::widgets::rtl(ui);
+    if rtl {
+        ui.painter().galley(pos2(r.max.x - MENU_PAD - lead - text.size().x, r.center().y - text.size().y / 2.0), text, col);
+        if let Some(k) = keys {
+            let at = pos2(r.min.x + MENU_PAD, r.center().y - k.size().y / 2.0);
+            ui.painter().galley(at, k, if hovered { t.menu_text } else { t.text_secondary });
+        }
+    } else {
+        ui.painter().galley(pos2(r.min.x + MENU_PAD + lead, r.center().y - text.size().y / 2.0), text, col);
+        if let Some(k) = keys {
+            let at = pos2(r.max.x - MENU_PAD - k.size().x, r.center().y - k.size().y / 2.0);
+            ui.painter().galley(at, k, if hovered { t.menu_text } else { t.text_secondary });
+        }
     }
-    art(ui.painter(), r, col);
+    // In RTL, anchor right-aligned trailing artwork near the reading end (left) so it stays opposite the label.
+    let art_r = if rtl && art_w > 0.0 { Rect::from_min_max(r.min, pos2((r.min.x + art_w + MENU_PAD).min(r.max.x), r.max.y)) } else { r };
+    art(ui.painter(), art_r, col);
     resp
 }
 
@@ -196,16 +384,54 @@ const CHECK_COL: f32 = 14.0;
 /// `Some(true)`) is drawn in its own column ahead of the icon, so a checked entry's label does
 /// not move against the unchecked ones.
 pub fn menu_icon_item(ui: &mut Ui, icon: Option<crate::icons::Icon>, on: Option<bool>, label: &str, shortcut: &str) -> bool {
+    let rtl = crate::widgets::rtl(ui);
     let paint = |p: &egui::Painter, r: Rect, col: Color32| {
         if on == Some(true) {
             let mark = p.layout_no_wrap("✓".to_owned(), regular(11.5), col);
-            p.galley(pos2(r.min.x + MENU_PAD, r.center().y - mark.size().y / 2.0), mark, col);
+            let x = if rtl { r.max.x - MENU_PAD - mark.size().x } else { r.min.x + MENU_PAD };
+            p.galley(pos2(x, r.center().y - mark.size().y / 2.0), mark, col);
         }
         if let Some(icon) = icon {
-            crate::icons::paint(p, Rect::from_min_size(pos2(r.min.x + MENU_PAD + CHECK_COL, r.center().y - 8.0), vec2(16.0, 16.0)), icon, col);
+            let x = if rtl { r.max.x - MENU_PAD - CHECK_COL - 16.0 } else { r.min.x + MENU_PAD + CHECK_COL };
+            crate::icons::paint(p, Rect::from_min_size(pos2(x, r.center().y - 8.0), vec2(16.0, 16.0)), icon, col);
         }
     };
     let resp = lit_row(ui, label, shortcut, 0.0, CHECK_COL + 22.0, paint, false);
     a11y::menu_item(&resp, label, shortcut, on);
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtl_lit_row_places_art_opposite_label() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.right_to_left = true);
+        let mut art_rect = None;
+        ctx.run_ui(Default::default(), |ui| {
+            egui::Area::new(egui::Id::unique("menu-rtl-test")).fixed_pos(pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
+                ui.set_width(220.0);
+                let _ = lit_row(
+                    ui,
+                    "קצוות עגולים",
+                    "",
+                    64.0,
+                    0.0,
+                    |_pt, r, _| {
+                        art_rect = Some(r);
+                    },
+                    false,
+                );
+            });
+        })
+        .textures_delta
+        .clear();
+        let art_r = art_rect.expect("art invoked");
+        // Artwork paints relative to art_r.max.x in [art_r.max.x - 64.0, art_r.max.x],
+        // so its right edge stays on the left side while the RTL label sits at r.max.x - MENU_PAD.
+        assert!((art_r.max.x - (art_r.min.x + 64.0 + MENU_PAD)).abs() < 0.01, "art_r={art_r:?}");
+        assert!(art_r.max.x < 100.0, "expected trailing left placement, got {art_r:?}");
+    }
 }

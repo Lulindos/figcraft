@@ -34,6 +34,7 @@ use crate::invite::{Endpoint, Invite};
 use crate::join::GuestConfig;
 use crate::requests::{self, Publish};
 use crate::sessions::Sessions;
+use crate::web_images::IdbImages;
 
 /// Close code for leaving normally.
 const CLOSE_NORMAL: u16 = 1000;
@@ -68,7 +69,7 @@ thread_local! {
 /// Run `f` on session `id`'s driver, then set its timer for what's next, or forget the session
 /// once it's over. (Callbacks may drop their own closures: wasm-bindgen frees a closure only
 /// after it has returned.)
-fn with_driver(id: u64, f: impl FnOnce(&mut Driver<BrowserSocket>, Instant)) {
+pub(crate) fn with_driver(id: u64, f: impl FnOnce(&mut Driver<BrowserSocket>, Instant)) {
     let Some(g) = GUESTS.with(|t| t.borrow().get(&id).cloned()) else { return };
     let done = {
         let Ok(mut g) = g.try_borrow_mut() else {
@@ -92,7 +93,7 @@ struct Handlers {
 }
 
 /// The browser's WebSocket behind the driver's [`Socket`].
-struct BrowserSocket {
+pub(crate) struct BrowserSocket {
     id: u64,
     ws: Option<(WebSocket, Handlers)>,
 }
@@ -142,6 +143,11 @@ fn js_error(e: &wasm_bindgen::JsValue) -> String {
 /// Whether this page may reach `server`: an `https://` page can't open an unencrypted `ws://`
 /// connection, except to this machine.
 fn reachable(server: &Endpoint) -> Result<(), String> {
+    // A browser checks certificates against its authorities only: it can't hold a connection to
+    // the one certificate an app's invite pins.
+    if server.cert.is_some() {
+        return Err("that session is hosted by an app on its local network with its own certificate, which a browser can't check: join it from the desktop app".into());
+    }
     let secure_page = web_sys::window().and_then(|w| w.location().protocol().ok()).is_some_and(|p| p == "https:");
     if secure_page && !server.secure && !server.loopback() {
         return Err("this page was loaded over https, and browsers block unencrypted ws:// connections; use a wss:// address (a server behind TLS), open FigCraft from an http:// address (like http://localhost:8767), or use the desktop app".into());
@@ -219,7 +225,7 @@ impl LiveLink for NetLink {
         let (id, sock) = socket();
         let inbox = self.sessions.inbox();
         let cfg = GuestConfig { lookup, ..GuestConfig::new(invite, name.to_string()) };
-        run(id, Driver::start(sock, cfg, inbox.clone(), Instant::now()));
+        run(id, Driver::start(sock, cfg, inbox.clone(), Instant::now()).with_images(Box::new(IdbImages { conn: id })));
         self.started(session, id, inbox);
         Ok(())
     }
@@ -231,10 +237,12 @@ impl LiveLink for NetLink {
         let key = requests::server_key(o.key, query);
         // Until the upload is done the invite names only the server.
         let cfg = GuestConfig::new(Invite { server: server.clone(), file: String::new(), token: String::new() }, o.me);
-        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share };
+        // The file's images go up now: kept here, the welcome after the upload needn't bring them back.
+        crate::web_images::keep(figcraft_collab::hashed_images(&o.doc));
+        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share, expires: o.expires };
         let (id, sock) = socket();
         let inbox = self.sessions.inbox();
-        run(id, Driver::publish(sock, cfg, job, inbox.clone(), Instant::now()));
+        run(id, Driver::publish(sock, cfg, job, inbox.clone(), Instant::now()).with_images(Box::new(IdbImages { conn: id })));
         self.started(session, id, inbox);
         Ok(())
     }
@@ -245,10 +253,15 @@ impl LiveLink for NetLink {
         true
     }
 
-    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) {
-        if !jobs.is_empty() && !self.fetching.swap(true, Ordering::SeqCst) {
-            self.ask(exchange::libraries(jobs.into(), self.fetching.clone()));
+    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) -> bool {
+        if jobs.is_empty() {
+            return true;
         }
+        if self.fetching.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.ask(exchange::libraries(jobs.into(), self.fetching.clone()));
+        true
     }
 
     fn leave(&mut self, session: SessionId) {

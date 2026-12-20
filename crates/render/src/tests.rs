@@ -54,7 +54,7 @@ fn vector_regions_use_their_own_paints_and_empty_regions_do_not_erase() {
             Region { loops: vec![vec![0, 1, 2, 3]], winding: WindingRule::NonZero, fills: Some(vec![]), ..Default::default() },
         ],
     };
-    let id = d.create(page, NodeKind::Vector { network }, "V", 10.0, 10.0, 20.0, 10.0).unwrap();
+    let id = d.create(page, NodeKind::Vector { network: network.into() }, "V", 10.0, 10.0, 20.0, 10.0).unwrap();
     d.get_mut(id).unwrap().fills.clear();
     let pix = render_view(&d, page, &view(40, 30), &Options { background: Some(Color::WHITE), ..Default::default() }).unwrap();
     assert_eq!(px(&pix, 15, 15), [255, 0, 0, 255]);
@@ -76,10 +76,7 @@ fn region_paint_space_preserves_gradient_image_and_pattern_placement() {
     for (i, pixel) in image.pixels_mut().iter_mut().enumerate() {
         *pixel = tiny_skia::PremultipliedColorU8::from_rgba((i % 8 * 30) as u8, (i / 8 * 60) as u8, 30, 255).unwrap();
     }
-    d.images.insert(
-        "region-frame-image".into(),
-        figcraft_doc::ImageData { bytes: std::sync::Arc::new(encode_png(&image).unwrap()), width: 8, height: 4 },
-    );
+    d.images.insert("region-frame-image".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(encode_png(&image).unwrap()), 8, 4));
     let mut pattern = PatternPaint::new(tile.0);
     pattern.spacing = (3.0, 4.0);
     let paints = [
@@ -106,7 +103,7 @@ fn region_paint_space_preserves_gradient_image_and_pattern_placement() {
             region.paint_space = Some(RegionPaintSpace { width: 60.0, height: 30.0, transform: frame });
         }
         let n = d.get_mut(id).unwrap();
-        n.kind = NodeKind::Vector { network };
+        n.kind = NodeKind::Vector { network: network.into() };
         n.transform = Affine::IDENTITY;
         n.width = 120.0;
         n.height = 100.0;
@@ -145,7 +142,7 @@ fn styled_vector_mask_unions_region_windings_and_excludes_unpainted_regions() {
         });
     }
     network.regions = regions;
-    let mask = d.create(group, NodeKind::Vector { network }, "Mask", 0.0, 0.0, 60.0, 20.0).unwrap();
+    let mask = d.create(group, NodeKind::Vector { network: network.into() }, "Mask", 0.0, 0.0, 60.0, 20.0).unwrap();
     {
         let n = d.get_mut(mask).unwrap();
         n.fills.clear();
@@ -180,9 +177,10 @@ fn inherited_paint_frames_keep_overlapping_regions_in_vector_masks() {
             winding: WindingRule::EvenOdd,
             fills: None,
             paint_space: Some(figcraft_doc::RegionPaintSpace { width: 20.0, height: 20.0, transform: Affine::translate((x, 0.0)) }),
+            ..Default::default()
         });
     }
-    let mask = d.create(group, NodeKind::Vector { network }, "Mask", 0.0, 0.0, 30.0, 20.0).unwrap();
+    let mask = d.create(group, NodeKind::Vector { network: network.into() }, "Mask", 0.0, 0.0, 30.0, 20.0).unwrap();
     let n = d.get_mut(mask).unwrap();
     n.fills = vec![Paint::solid(Color::BLACK)];
     n.is_mask = true;
@@ -301,6 +299,30 @@ fn strokes_align() {
 }
 
 #[test]
+fn cut_corners_clip_children_and_follow_individual_stroke_weights() {
+    use figcraft_geom::CornerStyle;
+    let mut d = figcraft_doc::Document::new("cut corners");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 80.0, 80.0).unwrap();
+    let child = d.create(f, NodeKind::Rectangle, "Child", 0.0, 0.0, 80.0, 80.0).unwrap();
+    d.get_mut(child).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    for (style, inside) in [(CornerStyle::Chamfer, true), (CornerStyle::Concave, false)] {
+        let n = d.get_mut(f).unwrap();
+        n.clip = true;
+        n.corners.style = style;
+        n.corners.radii = [24.0; 4];
+        n.strokes = vec![Paint::solid(Color::BLACK)];
+        n.stroke.align = StrokeAlign::Inside;
+        n.stroke.sides = Some([4.0, 0.0, 0.0, 2.0]);
+        let pix = render_view(&d, p, &view(80, 80), &Options::default()).unwrap();
+        assert_eq!(px(&pix, 14, 14)[0] != 0xF5, inside);
+        assert_eq!(px(&pix, 40, 2), [0, 0, 0, 255]);
+        assert_eq!(px(&pix, 1, 40), [0, 0, 0, 255]);
+        assert_eq!(px(&pix, 40, 78), [255, 255, 255, 255]);
+    }
+}
+
+#[test]
 fn side_strokes_follow_rounded_corners() {
     // border-l-4 rounded-r-lg: a straight 4 px bar on the left, nothing on the other edges.
     let mut d = figcraft_doc::Document::new("t");
@@ -318,6 +340,87 @@ fn side_strokes_follow_rounded_corners() {
     }
     for (x, y) in [(14, 40), (129, 40), (126, 12), (126, 67), (70, 10), (70, 69)] {
         assert_eq!(px(&pix, x, y), [255, 255, 255, 255], "({x}, {y})");
+    }
+}
+
+#[test]
+fn equal_side_weights_paint_what_the_one_weight_paints_where_the_stroke_overlaps_itself() {
+    use figcraft_geom::kurbo::{Point, Shape as _};
+    // Dots closer than their size overlap: filled by the wrong rule, the overlaps would be holes.
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 120.0, 60.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.weight = 6.0;
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.brush = Some(figcraft_doc::Brush { spacing: 0.3, ..figcraft_doc::Brush::new("dots") });
+    n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 10.0, wiggle: 2.0, smoothing: 0.5 }));
+    let path = figcraft_doc::geometry::shape_path(n).unwrap();
+    let painted = |n: &figcraft_doc::Node| {
+        let area = crate::draw::stroke_area(n, &path, true);
+        let even_odd = crate::draw::stroke_rule(n, true) == FillRule::EvenOdd;
+        let mut hits = Vec::new();
+        for i in -30..270 {
+            for j in -30..150 {
+                let at = Point::new(f64::from(i) / 2.0 + 0.25, f64::from(j) / 2.0 + 0.25);
+                let w = area.winding(at);
+                hits.push(if even_odd { w % 2 != 0 } else { w != 0 });
+            }
+        }
+        hits
+    };
+    let one = painted(n);
+    n.stroke.sides = Some([6.0; 4]);
+    let sides = painted(n);
+    let differ = one.iter().zip(&sides).filter(|(a, b)| a != b).count();
+    let inked = one.iter().filter(|h| **h).count();
+    assert!(one.len() == sides.len() && differ * 200 < inked, "{differ} of {inked} points differ");
+}
+
+#[test]
+fn side_strokes_wobble_with_a_dynamic_stroke_and_keep_their_weights() {
+    use figcraft_geom::kurbo::Shape as _;
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 120.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.sides = Some([4.0, 0.0, 4.0, 0.0]);
+    let path = figcraft_doc::geometry::shape_path(n).unwrap();
+    let plain = crate::draw::stroke_area(n, &path, true).bounding_box();
+    n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 10.0, wiggle: 3.0, smoothing: 0.5 }));
+    let area = crate::draw::stroke_area(n, &path, true);
+    let bb = area.bounding_box();
+    assert!(bb.y0 < plain.y0 - 0.5 || bb.y1 > plain.y1 + 0.5, "the top and bottom wobble: {bb:?} against {plain:?}");
+    // The left and right sides keep their weight of 0.
+    for x in [-1.0, 1.0, 119.0, 121.0] {
+        assert_eq!(area.winding(figcraft_geom::kurbo::Point::new(x, 30.0)), 0, "x {x}");
+    }
+}
+
+#[test]
+fn a_translucent_layers_wobbling_side_strokes_draw_past_their_weight() {
+    // A layer at half opacity draws in a layer of its own, as large as its strokes reach: a wide
+    // wobble, or a scatter brush's copies strayed far from a slight one.
+    let scatter = figcraft_doc::Brush { scatter: 3.0, ..figcraft_doc::Brush::new("dots") };
+    for (wiggle, brush) in [(10.0, None), (1.0, Some(scatter))] {
+        let mut d = figcraft_doc::Document::new("t");
+        let p = d.first_page().unwrap();
+        let r = d.create(p, NodeKind::Rectangle, "R", 40.0, 40.0, 120.0, 60.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.opacity = 0.5;
+        n.strokes = vec![Paint::solid(Color::BLACK)];
+        n.stroke.align = StrokeAlign::Center;
+        n.stroke.sides = Some([2.0, 0.0, 2.0, 0.0]);
+        n.stroke.brush = brush;
+        n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 5.0, wiggle, smoothing: 0.5 }));
+        let pix = render_view(&d, p, &view(200, 140), &Options::default()).unwrap();
+        let page = px(&pix, 2, 2);
+        // Further from the edges than half the weight, the wiggle and the edge's antialiasing.
+        let inked = |rows: std::ops::Range<u32>| rows.flat_map(|y| (40..160).map(move |x| (x, y))).filter(|(x, y)| px(&pix, *x, *y) != page).count();
+        assert!(inked(29..37) + inked(103..111) > 0, "wiggle {wiggle}: the strokes draw past their weight");
     }
 }
 
@@ -352,6 +455,27 @@ fn a_rounded_shape_strokes_only_the_side_asked_for() {
     }
 }
 
+/// #3572: a stroke set on one side paints when the overall stroke weight is 0.
+#[test]
+fn one_sided_stroke_paints_at_zero_weight() {
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.align = StrokeAlign::Inside;
+    n.stroke.weight = 0.0;
+    n.stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+    let pix = render_view(&d, p, &view(120, 80), &Options::default()).unwrap();
+    // The 1 px bar on the bottom edge paints; no other edge is stroked.
+    for x in 0..100 {
+        assert_eq!(px(&pix, x, 59), [0, 0, 0, 255], "x {x}");
+    }
+    for (x, y) in [(50, 0), (0, 30), (99, 30), (50, 58)] {
+        assert_eq!(px(&pix, x, y), [255, 255, 255, 255], "({x}, {y})");
+    }
+}
 #[test]
 fn mask_clips_siblings() {
     let mut d = figcraft_doc::Document::new("t");
@@ -432,7 +556,7 @@ fn text_renders_something() {
     let p = d.first_page().unwrap();
     let mut td = TextData::new("Hello");
     td.style.font_size = 32.0;
-    d.create(p, NodeKind::Text(td), "T", 0.0, 0.0, 200.0, 50.0).unwrap();
+    d.create(p, NodeKind::Text(td.into()), "T", 0.0, 0.0, 200.0, 50.0).unwrap();
     let pix = render_view(&d, p, &view(200, 60), &Options { background: Some(Color::WHITE), ..Default::default() }).unwrap();
     let dark = pix.data().as_chunks::<4>().0.iter().filter(|c| c[0] < 100).count();
     if figcraft_text::find_face("Inter", "Regular").is_some() {
@@ -455,7 +579,7 @@ fn colour_emoji_draw_their_pixels() {
     let mut td = TextData::new("\u{1F600}");
     (td.style.font_family, td.style.font_style) = (family.clone(), style.clone());
     td.style.font_size = 48.0;
-    d.create(p, NodeKind::Text(td), "T", 0.0, 0.0, 200.0, 64.0).unwrap();
+    d.create(p, NodeKind::Text(td.into()), "T", 0.0, 0.0, 200.0, 64.0).unwrap();
     let pix = render_view(&d, p, &view(100, 80), &Options { background: Some(Color::WHITE), ..Default::default() }).unwrap();
     // The emoji is the only thing in this document that paints saturated colour.
     let coloured = pix
@@ -517,7 +641,7 @@ fn images_are_managed_into_the_file_profile() {
     let (mut d, _, r) = doc_with_rect(Color::WHITE);
     let mut red = Pixmap::new(4, 4).unwrap();
     red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
-    d.images.insert("red".into(), figcraft_doc::ImageData { bytes: std::sync::Arc::new(encode_png(&red).unwrap()), width: 4, height: 4 });
+    d.images.insert("red".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(encode_png(&red).unwrap()), 4, 4));
     d.get_mut(r).unwrap().fills = vec![Paint::image("red", ImageScaleMode::Fill)];
     let center = |d: &Document| {
         let pix = render_node(d, r, 1.0).unwrap();

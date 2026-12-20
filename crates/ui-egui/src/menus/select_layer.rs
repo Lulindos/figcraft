@@ -24,10 +24,13 @@ pub(super) fn select_layer_menu(app: &mut FigApp, ui: &mut Ui, pos: egui::Pos2, 
     let p = app.to_page(pos);
     let Ok(ds) = app.session.ds() else { return false };
     let tol = 2.0 / ds.view.zoom.max(1e-6);
-    let opts = figcraft_doc::geometry::HitOpts { locked: true };
+    let opts = figcraft_doc::geometry::HitOpts { locked: true, ..Default::default() };
     let layers: Vec<(figcraft_doc::NodeId, usize, String, bool)> = {
         let result = figcraft_engine::booleans::result_outline(&ds.doc, &ds.selection);
-        figcraft_doc::geometry::layers_at_opts(&ds.doc, ds.page, p, tol, Some(&result), opts)
+        let image = |paint: &figcraft_color::ImagePaint, n: &figcraft_doc::Node, lp: figcraft_geom::Point| {
+            figcraft_engine::image_hit::coverage(&ds.doc, paint, n, lp)
+        };
+        figcraft_doc::geometry::layers_at_opts(&ds.doc, ds.page, p, tol, Some(&result), opts, Some(&image))
             .into_iter()
             .take(40)
             .filter_map(|(id, depth)| {
@@ -44,11 +47,19 @@ pub(super) fn select_layer_menu(app: &mut FigApp, ui: &mut Ui, pos: egui::Pos2, 
     let sel = ds.selection.clone();
     let picked = submenu_at(
         ui,
-        SubmenuOptions { area: Id::unique("ctx_select_layer"), key: SELECT_LAYER, label: tr("Select layer"), gap: 4.0, constrain: true, tokens: t },
+        SubmenuOptions {
+            area: Id::unique("ctx_select_layer"),
+            key: SELECT_LAYER,
+            label: tr("Select layer"),
+            gap: 4.0,
+            constrain: true,
+            tokens: t,
+            themed: false,
+        },
         |ui| {
             let mut picked = None;
             for (id, depth, name, locked) in &layers {
-                if indented_item(ui, name, "", true, sel.contains(id), *locked, 12.0 * (*depth).min(8) as f32, t) {
+                if indented_item(ui, name, "", true, sel.contains(id), *locked, 12.0 * (*depth).min(8) as f32, t).0 {
                     picked = Some(*id);
                 }
             }

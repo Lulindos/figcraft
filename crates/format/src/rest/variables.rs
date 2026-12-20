@@ -65,16 +65,18 @@ pub(super) fn value(kind: VariableType, v: &Value) -> Option<VariableValue> {
         VariableType::Number => VariableValue::Number(v.as_f64().filter(|x| x.is_finite())?.clamp(-1e9, 1e9)),
         VariableType::String => VariableValue::String(v.as_str()?.chars().take(MAX_STRING).collect()),
         VariableType::Boolean => VariableValue::Boolean(v.as_bool()?),
+        VariableType::Easing => return None,
     })
 }
 
 /// `collections` of `vars` (with their variables) as a local variables response, which
 /// [`Ctx::variables`] reads back. Aliases to variables outside them are written as the value they
 /// resolve to in the default modes. Colour calculations have no shape in this JSON, so they go out
-/// as the colour they resolve to in the mode they are written for.
+/// as the colour they resolve to in the mode they are written for. Easing variables have no type
+/// here and are left out.
 pub fn export(vars: &Variables, collections: &[&Collection]) -> Value {
     let ids: BTreeSet<&str> = collections.iter().map(|c| c.id.as_str()).collect();
-    let members: Vec<&Variable> = vars.variables.iter().filter(|v| ids.contains(v.collection.as_str())).collect();
+    let members: Vec<&Variable> = vars.variables.iter().filter(|v| ids.contains(v.collection.as_str()) && v.kind != VariableType::Easing).collect();
     let exported: BTreeSet<&str> = members.iter().map(|v| v.id.as_str()).collect();
     let mut colls = Map::new();
     for c in collections {
@@ -107,6 +109,7 @@ pub fn export(vars: &Variables, collections: &[&Collection]) -> Value {
             VariableType::Number => "FLOAT",
             VariableType::String => "STRING",
             VariableType::Boolean => "BOOLEAN",
+            VariableType::Easing => continue,
         };
         let scopes = v.scopes.clone().unwrap_or_else(|| vec![ALL_SCOPES.to_string()]);
         out.insert(
@@ -128,7 +131,7 @@ fn raw(v: &VariableValue) -> Value {
         VariableValue::String(s) => json!(s),
         VariableValue::Boolean(b) => json!(b),
         VariableValue::Alias(a) => json!({"type": "VARIABLE_ALIAS", "id": a}),
-        VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => Value::Null,
+        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => Value::Null,
     }
 }
 
@@ -386,8 +389,11 @@ impl Ctx<'_> {
                 self.warn("variable bindings to properties the layer doesn't have were skipped");
                 continue;
             }
+            // A component property takes a string variable (variant and text) or a boolean one;
+            // the engine checks which when it applies the binding.
+            let prop = field.starts_with(PROP_BINDING);
             match self.var_kinds.get(var) {
-                Some(kind) if *kind == field_type(&field) => {
+                Some(kind) if *kind == field_type(&field) || (prop && matches!(kind, VariableType::String | VariableType::Boolean)) => {
                     n.bound.insert(field, var.to_string());
                 }
                 Some(_) => self.warn("variable bindings whose variable type doesn't fit the property were skipped"),
@@ -400,6 +406,44 @@ impl Ctx<'_> {
         n.var_modes.extend(self.modes(j));
     }
 }
+
+impl Ctx<'_> {
+    /// The colour bindings of a vector region's own paints (`paints`, the paint list it was read
+    /// from), named as a layer's (`fills/<i>/color`, `fills/<i>/stops/<j>/color`). As for a layer,
+    /// indices only count when every paint came across.
+    pub(super) fn region_bindings(&mut self, region: &mut figcraft_doc::Region, paints: &[Value]) {
+        let Some(ours) = region.fills.as_ref().filter(|f| f.len() == paints.len()) else { return };
+        let mut found: Vec<(String, &str)> = Vec::new();
+        for (i, (p, our)) in paints.iter().zip(ours).enumerate() {
+            let stops = match &our.kind {
+                PaintKind::Gradient(g) => g.stops.len(),
+                _ => 0,
+            };
+            for (s, stop) in list(p, "gradientStops").iter().enumerate().take(stops) {
+                if let Some(var) = stop.get("boundVariables").and_then(|b| b.get("color")).and_then(alias) {
+                    found.push((format!("fills/{i}/stops/{s}/color"), var));
+                }
+            }
+            if let Some(var) = p.get("boundVariables").and_then(|b| b.get("color")).and_then(alias)
+                && our.solid_color().is_some()
+            {
+                found.push((format!("fills/{i}/color"), var));
+            }
+        }
+        for (field, var) in found {
+            match self.var_kinds.get(var) {
+                Some(VariableType::Color) => {
+                    region.bound.insert(field, var.to_string());
+                }
+                Some(_) => self.warn("variable bindings whose variable type doesn't fit the property were skipped"),
+                None => self.warn("variable bindings to variables that aren't in the variables JSON (library variables) were skipped"),
+            }
+        }
+    }
+}
+
+/// The binding key prefix of an instance's component property (the engine's `PROP_BINDING`).
+pub(crate) const PROP_BINDING: &str = "componentProperties/";
 
 /// Map one `boundVariables` entry onto our field names; false when the property isn't bindable.
 fn node_binding<'v>(k: &str, v: &'v Value, n: &Node, out: &mut Vec<(String, &'v str)>) -> bool {
@@ -414,6 +458,15 @@ fn node_binding<'v>(k: &str, v: &'v Value, n: &Node, out: &mut Vec<(String, &'v 
             push("height", v.get("y").and_then(alias));
         }
         "itemSpacing" => push("gap", alias(v)),
+        // An instance's component properties, variant ones included (`Mode` bound to a string
+        // variable picks the variant it names): `componentProperties/<name>`, the engine's
+        // `PROP_BINDING` key that `variable.bind` writes.
+        "componentProperties" => {
+            let Some(props) = v.as_object() else { return false };
+            for (name, a) in props.iter().take(256) {
+                push(&format!("{PROP_BINDING}{name}"), alias(a));
+            }
+        }
         "counterAxisSpacing" => push("crossGap", alias(v)),
         "characters" | "visible" | "opacity" | "strokeWeight" | "strokeTopWeight" | "strokeRightWeight" | "strokeBottomWeight"
         | "strokeLeftWeight" | "paddingLeft" | "paddingRight" | "paddingTop" | "paddingBottom" | "topLeftRadius" | "topRightRadius"

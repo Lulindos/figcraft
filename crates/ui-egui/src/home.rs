@@ -13,10 +13,12 @@ use crate::FigApp;
 use crate::a11y;
 use crate::i18n::{tr, tr_noop};
 use crate::icons::{self, Icon};
-use crate::theme::{ACCENT, Tokens, regular, semibold};
+use crate::theme::{Tokens, regular, semibold};
 use crate::widgets;
+pub mod home_projects;
 pub mod home_recents;
 pub mod online;
+pub mod server_files;
 
 /// The section the home screen shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,14 +27,24 @@ pub enum Section {
     Recents,
     Online,
     Templates,
+    /// The project library ([`crate::home_projects`]): every file in it.
+    Projects,
+    /// Every folder.
+    Folders,
+    Favorites,
+    /// One folder's page ([`Home::folder`]).
+    Folder,
 }
 
 impl Section {
-    /// The sidebar, top to bottom.
-    const ALL: [(Section, Icon, &str); 3] = [
+    /// The sidebar, top to bottom (the library's sections after the first three).
+    const ALL: [(Section, Icon, &str); 6] = [
         (Section::Recents, Icon::Home, tr_noop("Recents")),
         (Section::Online, Icon::Online, tr_noop("Online")),
         (Section::Templates, Icon::Assets, tr_noop("Templates")),
+        (Section::Projects, Icon::Page, tr_noop("All projects")),
+        (Section::Folders, Icon::Folder, tr_noop("All folders")),
+        (Section::Favorites, Icon::Star, tr_noop("Favorites")),
     ];
 
     /// The id `ui.set {homeSection}` and `ui.inspect` use.
@@ -41,11 +53,20 @@ impl Section {
             Section::Recents => "recents",
             Section::Online => "online",
             Section::Templates => "templates",
+            Section::Projects => "projects",
+            Section::Folders => "folders",
+            Section::Favorites => "favorites",
+            Section::Folder => "folder",
         }
     }
 
     pub fn parse(id: &str) -> Option<Section> {
-        Section::ALL.into_iter().map(|(section, ..)| section).find(|section| section.id() == id)
+        Section::ALL.into_iter().map(|(section, ..)| section).chain([Section::Folder]).find(|section| section.id() == id)
+    }
+
+    /// One of the project library's pages.
+    pub fn library(self) -> bool {
+        matches!(self, Section::Projects | Section::Folders | Section::Favorites | Section::Folder)
     }
 }
 
@@ -60,6 +81,10 @@ pub struct Home {
     pub kind: Option<Kind>,
     /// The recent files: what is known about each, and the selection.
     pub recents: crate::home_recents::Recents,
+    /// The folder [`Section::Folder`] shows (an id of the project library).
+    pub folder: Option<String>,
+    /// The project library's pages, dialogs and sidebar.
+    pub projects: crate::home_projects::ProjectsUi,
 }
 
 const SIDEBAR: f32 = 240.0;
@@ -102,9 +127,6 @@ pub(crate) fn file_row(ui: &Ui, t: &Tokens, r: Rect, resp: &Response, row: &File
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
-    if let Some((icon, tint)) = row.mark {
-        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 8.0, r.center().y - 8.0), vec2(16.0, 16.0)), icon, tint);
-    }
     let (name_font, detail_font) = (regular(12.0), regular(row.detail_size));
     let width = |s: &str, font: &egui::FontId| ui.painter().layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
     let room = (r.width() - 40.0).max(0.0);
@@ -120,14 +142,25 @@ pub(crate) fn file_row(ui: &Ui, t: &Tokens, r: Rect, resp: &Response, row: &File
         widgets::elide_start_font(ui, row.detail, detail_room, detail_font.clone())
     };
     let cut = name != row.name || detail != row.detail;
-    ui.painter().text(pos2(r.min.x + 32.0, r.center().y), Align2::LEFT_CENTER, name, name_font, row.ink);
-    ui.painter().text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, detail, detail_font, row.detail_ink);
+    if crate::i18n::right_to_left() {
+        if let Some((icon, tint)) = row.mark {
+            icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 24.0, r.center().y - 8.0), vec2(16.0, 16.0)), icon, tint);
+        }
+        ui.painter().text(pos2(r.max.x - 32.0, r.center().y), Align2::RIGHT_CENTER, name, name_font, row.ink);
+        ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, detail, detail_font, row.detail_ink);
+    } else {
+        if let Some((icon, tint)) = row.mark {
+            icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 8.0, r.center().y - 8.0), vec2(16.0, 16.0)), icon, tint);
+        }
+        ui.painter().text(pos2(r.min.x + 32.0, r.center().y), Align2::LEFT_CENTER, name, name_font, row.ink);
+        ui.painter().text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, detail, detail_font, row.detail_ink);
+    }
     cut
 }
 
 /// A row of Recents' own lists: laid out in place, named for screen readers, ringed with the
 /// keyboard on it; true when chosen.
-fn listed(ui: &mut Ui, t: &Tokens, id: Id, height: f32, row: &FileRow) -> bool {
+pub(crate) fn listed(ui: &mut Ui, t: &Tokens, id: Id, height: f32, row: &FileRow) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(640.0), height), Sense::hover());
     let mut resp = ui.interact(r, id, Sense::click());
     a11y::button(&resp, row.name);
@@ -147,43 +180,54 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         // LegatIA (desktop app): the top light of the site (aurora + ASCII), behind the sidebar and the content
         #[cfg(not(target_arch = "wasm32"))]
         crate::legatia::home::aurora(ui, &t, rect, app.reduce_motion());
-        let left = Rect::from_min_size(rect.min, vec2(SIDEBAR, rect.height()));
-        ui.painter().line_segment([left.right_top(), left.right_bottom()], Stroke::new(1.0, crate::legatia::divider(&t)));
-        sidebar(app, ui, &t, left);
+        let rtl = crate::i18n::right_to_left();
+        let side = if rtl {
+            Rect::from_min_size(pos2(rect.max.x - SIDEBAR, rect.min.y), vec2(SIDEBAR, rect.height()))
+        } else {
+            Rect::from_min_size(rect.min, vec2(SIDEBAR, rect.height()))
+        };
+        let border_x = if rtl { side.left() } else { side.right() };
+        ui.painter().line_segment([pos2(border_x, side.top()), pos2(border_x, side.bottom())], Stroke::new(1.0, crate::legatia::divider(&t)));
+        sidebar(app, ui, &t, side);
+        let main =
+            if rtl { Rect::from_min_max(rect.min, pos2(side.min.x, rect.max.y)) } else { Rect::from_min_max(pos2(side.max.x, rect.min.y), rect.max) };
         if app.ui.home_view.file_query.trim().is_empty() && app.ui.home_view.section == Section::Online {
             // Your online files lay themselves out in the area (and scroll their own list).
-            let area = Rect::from_min_max(pos2(left.max.x + 40.0, rect.min.y + 24.0), rect.max - vec2(40.0, 24.0));
+            let area = main.shrink2(vec2(40.0, 24.0));
             crate::online::section(app, ui, area, &t);
             opened_join(app);
             return;
         }
-        let main = Rect::from_min_max(pos2(left.max.x, rect.min.y), rect.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
             egui::ScrollArea::vertical().id_salt("home").auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(40, 24)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
-                    if app.ui.home_view.file_query.trim().is_empty() {
-                        match app.ui.home_view.section {
-                            Section::Templates => templates(app, ui, &t),
-                            _ => recents(app, ui, &t),
-                        }
-                    } else {
-                        // LegatIA (desktop app): the search looks in the LegatIA files first; FigCraft's results (and its
-                        // "nothing matches") only when none of them matched
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let found = if cfg!(test) {
-                            0
+                    let align = if rtl { egui::Align::Max } else { egui::Align::Min };
+                    ui.with_layout(egui::Layout::top_down(align), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
+                        if app.ui.home_view.file_query.trim().is_empty() {
+                            match app.ui.home_view.section {
+                                Section::Templates => templates(app, ui, &t),
+                                section if section.library() && crate::home_projects::available() => crate::home_projects::section(app, ui, &t),
+                                _ => recents(app, ui, &t),
+                            }
                         } else {
-                            let query = app.ui.home_view.file_query.trim().to_lowercase();
-                            crate::legatia::home::search(app, ui, &t, &query)
-                        };
-                        #[cfg(target_arch = "wasm32")]
-                        let found = 0;
-                        if found == 0 {
-                            search_results(app, ui, &t);
+                            // LegatIA (desktop app): the search looks in the LegatIA files first; FigCraft's results (and its
+                            // "nothing matches") only when none of them matched
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let found = if cfg!(test) {
+                                0
+                            } else {
+                                let query = app.ui.home_view.file_query.trim().to_lowercase();
+                                crate::legatia::home::search(app, ui, &t, &query)
+                            };
+                            #[cfg(target_arch = "wasm32")]
+                            let found = 0;
+                            if found == 0 {
+                                search_results(app, ui, &t);
+                            }
+                            opened_join(app);
                         }
-                        opened_join(app);
-                    }
+                    });
                 });
             });
         });
@@ -233,11 +277,20 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect) {
         }
     });
     y += widgets::FIELD_H + 12.0;
-    for (section, icon, label) in Section::ALL {
+    for (i, (section, icon, label)) in Section::ALL.into_iter().enumerate() {
+        if section.library() && !crate::home_projects::available() {
+            continue;
+        }
         // LegatIA (desktop app): FigCraft's online collaboration (its servers) is not part of LegatIA
         #[cfg(not(target_arch = "wasm32"))]
         if !cfg!(test) && section == Section::Online {
             continue;
+        }
+        if i == 3 {
+            // The project library below the files and templates.
+            y += 6.0;
+            ui.painter().line_segment([pos2(left.min.x + 16.0, y), pos2(left.max.x - 16.0, y)], Stroke::new(1.0, t.border));
+            y += 8.0;
         }
         let r = Rect::from_min_size(pos2(left.min.x + 8.0, y), vec2(SIDEBAR - 16.0, 32.0));
         let resp = ui.interact(r, ui.scope_id().with(("home_section", label)), Sense::click());
@@ -250,15 +303,24 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect) {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
         focus_ring(ui, t, r, &resp, 5);
-        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 10.0, r.center().y - 8.0), vec2(16.0, 16.0)), icon, t.icon);
-        ui.painter().text(pos2(r.min.x + 36.0, r.center().y), Align2::LEFT_CENTER, tr(label), regular(12.0), t.text);
+        if crate::i18n::right_to_left() {
+            icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 26.0, r.center().y - 8.0), vec2(16.0, 16.0)), icon, t.icon);
+            ui.painter().text(pos2(r.max.x - 36.0, r.center().y), Align2::RIGHT_CENTER, tr(label), regular(12.0), t.text);
+        } else {
+            icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 10.0, r.center().y - 8.0), vec2(16.0, 16.0)), icon, t.icon);
+            ui.painter().text(pos2(r.min.x + 36.0, r.center().y), Align2::LEFT_CENTER, tr(label), regular(12.0), t.text);
+        }
         if resp.clicked() {
             app.ui.home_view.section = section;
             app.ui.home_view.file_query.clear();
+            app.ui.home_view.projects.filter.clear();
         }
         y += 34.0;
     }
     let pref_y = (left.max.y - 44.0).max(y + 12.0);
+    // The favourites under them, down to Preferences.
+    let rest = Rect::from_min_max(pos2(left.min.x + 8.0, y + 14.0), pos2(left.max.x - 8.0, pref_y - 12.0));
+    crate::home_projects::sidebar(app, ui, t, rest);
     if pref_y > y + 12.0 {
         ui.painter().line_segment([pos2(left.min.x + 12.0, pref_y - 6.0), pos2(left.max.x - 12.0, pref_y - 6.0)], Stroke::new(1.0, t.border));
     }
@@ -270,10 +332,16 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect) {
         ui.painter().rect_filled(r, CornerRadius::same(5), if current { t.selected_row } else { t.hover });
     }
     focus_ring(ui, t, r, &resp, 5);
-    icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 10.0, r.center().y - 8.0), vec2(16.0, 16.0)), Icon::Adjust, t.icon);
-    ui.painter().text(pos2(r.min.x + 36.0, r.center().y), Align2::LEFT_CENTER, tr("Preferences"), regular(12.0), t.text);
     let key_label = figcraft_engine::keymap::display("Cmd+,", crate::shortcuts::platform());
-    ui.painter().text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, &key_label, regular(11.0), t.text_secondary);
+    if crate::i18n::right_to_left() {
+        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 26.0, r.center().y - 8.0), vec2(16.0, 16.0)), Icon::Adjust, t.icon);
+        ui.painter().text(pos2(r.max.x - 36.0, r.center().y), Align2::RIGHT_CENTER, tr("Preferences"), regular(12.0), t.text);
+        ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, &key_label, regular(11.0), t.text_secondary);
+    } else {
+        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.min.x + 10.0, r.center().y - 8.0), vec2(16.0, 16.0)), Icon::Adjust, t.icon);
+        ui.painter().text(pos2(r.min.x + 36.0, r.center().y), Align2::LEFT_CENTER, tr("Preferences"), regular(12.0), t.text);
+        ui.painter().text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, &key_label, regular(11.0), t.text_secondary);
+    }
     resp = resp.on_hover_text(format!("{} ({})", tr("Preferences"), key_label));
     if resp.clicked() {
         app.ui.preferences = !app.ui.preferences;
@@ -291,6 +359,7 @@ fn search_results(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let query = app.ui.home_view.file_query.trim().to_lowercase();
     let mut count = open_files(app, ui, t, &query);
     count += crate::home_recents::section(app, ui, t, &query);
+    count += crate::home_projects::search(app, ui, t, &query);
 
     let online: Vec<_> = app.session.prefs.online_files.iter().filter(|f| file_matches(&f.name, &f.server, &query)).cloned().collect();
     let mut open_online = None;
@@ -334,7 +403,7 @@ fn search_results(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
 }
 
 /// A ring around a card or row that has the keyboard.
-fn focus_ring(ui: &Ui, t: &Tokens, rect: Rect, resp: &Response, radius: u8) {
+pub(crate) fn focus_ring(ui: &Ui, t: &Tokens, rect: Rect, resp: &Response, radius: u8) {
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(2.0, t.focus), StrokeKind::Outside);
     }
@@ -352,7 +421,7 @@ fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.add_space(24.0);
 }
 
-fn subheading(ui: &mut Ui, t: &Tokens, text: &str) {
+pub(crate) fn subheading(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.add_space(28.0);
     ui.label(egui::RichText::new(text).font(semibold(12.0)).color(t.text_secondary));
     ui.add_space(12.0);
@@ -394,12 +463,19 @@ fn recents(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         return;
     }
     heading(ui, t, tr("Recents"));
-    let (mut new_file, mut new_board, mut open) = (false, false, false);
+    let (mut new_file, mut new_board, mut open, mut restore) = (false, false, false, false);
     ui.horizontal_wrapped(|ui| {
         new_file = action_card(ui, t, Icon::PenNib, tr("New design file"), tr("Start from a blank canvas"));
         new_board = action_card(ui, t, Icon::Board, tr("New board"), tr("Sticky notes, shapes and connectors"));
         open = action_card(ui, t, Icon::Page, tr("Open file"), tr("Open .figcraft, .svg or images"));
+        // This run started without the last one's windows and tabs.
+        if app.restore_offered() {
+            restore = action_card(ui, t, Icon::WinRestore, tr("Restore last session"), tr("Reopen its windows and tabs"));
+        }
     });
+    if restore {
+        app.restore_last();
+    }
     if new_file || new_board {
         app.run(if new_board { "file.newBoard" } else { "file.new" }, json!({}));
         app.ui.home = false;
@@ -433,20 +509,23 @@ fn recents(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     crate::home_recents::section(app, ui, t, "");
 }
 
-/// The Open files list: the documents whose name or path has `query` (lower case; all for ""), a
-/// row each; choosing one shows its tab. How many are listed.
+/// List each open file matching by name, path or design text across all pages once.
+/// Choosing a row shows its tab. Returns how many were listed.
 fn open_files(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
-    let hit = |d: &&figcraft_engine::DocState| file_matches(&d.doc.name, d.path.as_deref().unwrap_or_default(), query);
-    let count = app.session.docs.iter().filter(hit).count();
-    if count == 0 {
-        return 0;
-    }
-    subheading(ui, t, tr("Open files"));
+    let mut count = 0;
     let mut switch = None;
-    for (i, d) in app.session.docs.iter().enumerate().filter(|(_, d)| hit(d)) {
+    for (i, d) in app.session.docs.iter().enumerate() {
         let detail = d.path.as_deref().unwrap_or_default();
+        let matches = query.is_empty() || file_matches(&d.doc.name, detail, query) || (d.doc.kind.is_design() && page_text_matches(&d.doc, query));
+        if !matches {
+            continue;
+        }
+        if count == 0 {
+            subheading(ui, t, tr("Open files"));
+        }
+        count += 1;
         let row = FileRow {
-            mark: Some((icons::file_mark(d.doc.kind), ACCENT)),
+            mark: Some((icons::file_mark(d.doc.kind), crate::theme::accent_over(t, t.panel))),
             name: &d.doc.name,
             ink: t.text,
             detail,
@@ -462,6 +541,16 @@ fn open_files(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
         app.ui.home = false;
     }
     count
+}
+
+/// Whether a text layer on one of `doc`'s pages has `query` (lower case). The library store holds
+/// imported components that are on no canvas, so it is left out.
+fn page_text_matches(doc: &figcraft_doc::Document, query: &str) -> bool {
+    doc.pages
+        .iter()
+        .flat_map(|p| doc.subtree(*p))
+        .filter_map(|id| doc.node(id)?.kind.text())
+        .any(|text| text.characters.to_lowercase().contains(query))
 }
 
 /// The file joined from the home screen (a code, or one of your online files) opened in a tab of
@@ -497,7 +586,7 @@ fn getting_started(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         tr("Hide these tips (Getting started in the Help menu shows them again)"),
     ) {
         app.run("help.gettingStarted", json!({"show": false}));
-        app.services.save_prefs(&app.session.prefs);
+        app.save_prefs();
     }
     for (i, (title, line, command)) in TIPS.into_iter().enumerate() {
         let cell = Rect::from_min_size(

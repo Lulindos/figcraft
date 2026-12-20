@@ -77,20 +77,44 @@ pub(crate) fn sources(ctx: &egui::Context, doc: &Arc<Document>, page: NodeId) ->
     })
 }
 
-fn noodles(app: &FigApp, ctx: &egui::Context, doc: &Arc<Document>, page: NodeId) -> Vec<Noodle> {
-    let mut out = Vec::new();
-    for &id in sources(ctx, doc, page).iter() {
-        let Some(n) = doc.node(id) else { continue };
-        let Some(from) = screen_rect(app, doc, id) else { continue };
-        for (k, it) in n.interactions.iter().enumerate() {
-            let Some(dest) = figcraft_doc::proto::walk(&it.actions).find_map(|a| a.dest()) else { continue };
-            // Change-to targets are variants; draw to them as they are.
-            let Some(to) = screen_rect(app, doc, dest) else { continue };
-            if doc.page_of(dest) != Some(page) {
-                continue;
+/// The prototype navigation edges (`source`, `interaction_index`, `dest`) on `page`, extracted
+/// once per document version so pan, zoom, and remote-cursor repaints never re-walk every
+/// interaction's action tree on every frame.
+#[derive(Clone, Default)]
+struct NoodleEdges {
+    doc: Option<Arc<Document>>,
+    page: Option<NodeId>,
+    edges: Arc<Vec<(NodeId, usize, NodeId)>>,
+}
+
+pub(crate) fn noodle_edges(ctx: &egui::Context, doc: &Arc<Document>, page: NodeId) -> Arc<Vec<(NodeId, usize, NodeId)>> {
+    let srcs = sources(ctx, doc, page);
+    ctx.data_mut(|d| {
+        let c = d.get_temp_mut_or_default::<NoodleEdges>(Id::unique("proto_canvas_noodle_edges"));
+        if !(c.doc.as_ref().is_some_and(|d| Arc::ptr_eq(d, doc)) && c.page == Some(page)) {
+            let mut edges = Vec::new();
+            for &id in srcs.iter() {
+                let Some(n) = doc.node(id) else { continue };
+                for (k, it) in n.interactions.iter().enumerate() {
+                    let Some(dest) = figcraft_doc::proto::walk(&it.actions).find_map(|a| a.dest()) else { continue };
+                    if doc.page_of(dest) == Some(page) {
+                        edges.push((id, k, dest));
+                    }
+                }
             }
-            out.push(Noodle { source: id, index: k, pts: curve_between(from, to) });
+            *c = NoodleEdges { doc: Some(doc.clone()), page: Some(page), edges: Arc::new(edges) };
         }
+        c.edges.clone()
+    })
+}
+
+fn noodles(app: &FigApp, ctx: &egui::Context, doc: &Arc<Document>, page: NodeId) -> Vec<Noodle> {
+    let edges = noodle_edges(ctx, doc, page);
+    let mut out = Vec::with_capacity(edges.len());
+    for &(id, k, dest) in edges.iter() {
+        let Some(from) = screen_rect(app, doc, id) else { continue };
+        let Some(to) = screen_rect(app, doc, dest) else { continue };
+        out.push(Noodle { source: id, index: k, pts: curve_between(from, to) });
     }
     out
 }
@@ -191,11 +215,14 @@ fn arrow(painter: &egui::Painter, pts: &[Pos2; 4], col: Color32) {
     painter.add(Shape::convex_polygon(vec![tip, tip - dir * 8.0 + n * 4.5, tip - dir * 8.0 - n * 4.5], col, Stroke::NONE));
 }
 
-fn plus_handle(painter: &egui::Painter, c: Pos2, hot: bool) {
-    painter.circle_filled(c, HANDLE_R + if hot { 1.0 } else { 0.0 }, crate::theme::canvas_accent(painter.ctx()));
+pub(crate) fn plus_handle(painter: &egui::Painter, c: Pos2, hot: bool) {
+    let fill = crate::theme::canvas_accent(painter.ctx());
+    // The "+" in ink that reads on the fill: white, or black on a white or near-white accent.
+    let ink = crate::theme::ink_on(fill);
+    painter.circle_filled(c, HANDLE_R + if hot { 1.0 } else { 0.0 }, fill);
     painter.circle_stroke(c, HANDLE_R + if hot { 1.0 } else { 0.0 }, Stroke::new(1.5, Color32::WHITE));
-    painter.line_segment([c - vec2(3.5, 0.0), c + vec2(3.5, 0.0)], Stroke::new(1.5, Color32::WHITE));
-    painter.line_segment([c - vec2(0.0, 3.5), c + vec2(0.0, 3.5)], Stroke::new(1.5, Color32::WHITE));
+    painter.line_segment([c - vec2(3.5, 0.0), c + vec2(3.5, 0.0)], Stroke::new(1.5, ink));
+    painter.line_segment([c - vec2(0.0, 3.5), c + vec2(0.0, 3.5)], Stroke::new(1.5, ink));
 }
 
 /// Draw connections, handles and a connection being dragged.
@@ -285,6 +312,11 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
             ctx.data_mut(|d| d.remove::<Drag>(drag_id()));
         }
         overlay_ghost::end(app, &ctx);
+        return false;
+    }
+    // A colour picker's eyedropper takes the press: sampling a colour for the picker (an overlay
+    // background's, edited in the interaction editor) keeps the editor and its picker open.
+    if drag.is_none() && app.session.tool.pick_only {
         return false;
     }
     let (pos, pressed, down, released) = ctx.input(|i| {

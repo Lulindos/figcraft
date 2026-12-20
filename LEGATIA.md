@@ -177,6 +177,32 @@ da versão web (`v<X.Y.Z>-legatia.<n>`) têm sufixo e o verificador de atualiza�
   não há ninguém dentro (a antiga fica guardada). Código em `tools/legatia-sync` e `tools/porteiro` no repositório do site.
 - **Envio que falha** aparece no botão ("Não subiu"), com o motivo.
 
+## 0.21.0: FigCraft v0.21.0 (16/12/2026), com a aba Agente deles
+
+- **Base:** merge da tag `v0.21.0` (inclui 0.19.0 e 0.20.0 deles; a troca da base da interface que tinha ficado de fora na 0.19 entra
+  agora). `LEGATIA_BASE` = `v0.21.0`. Todos os crates do craft-libs no rev `6086036`.
+- **`vendor/craft-update` refeito no rev `6086036`.** Os diálogos de atualização agora são do craft-ui (`stack_dialogs.rs`, cantos e
+  fontes vêm do tema), então os ajustes antigos de `dialog.rs` (cantos, monoespaçada) e de `translate.rs::button` (maiúsculas) deixaram de
+  existir no crate. Continuam: `msi_copy.rs::is_legacy` (`false` para `Lulindos/figcraft`, com teste), `portable.rs` (arquivo em uso vai
+  de lado, `clear_aside`, dois testes Windows) e `self_update/helper.rs::signed_like` (build sem certificado: vale o SHA-256 do download).
+  Os textos dos diálogos vêm de `UpdateWords` (inglês por padrão); `legatia::update_text` segue traduzindo as mensagens do atualizador
+  (`Updater::with_translator`).
+- **Aba Agente (deles) e orbe (nosso) lado a lado.** `crates/agent`, `chat.rs`, `agents.rs` e `live/agent.rs` entram como vieram; o
+  orbe (`legatia/agent.rs`) não mudou. Como os dois convivem fica para decidir.
+- **Onde as nossas linhas foram parar:** o vidro do canvas foi para `CanvasState::take_render` (o `frost` lê a cópia que o canvas guarda,
+  `tex_pixels`, inclusive depois de remendos parciais); o chip de sincronizar e os botões da página anfitriã ficam à esquerda do sino novo
+  (`tabs.rs::strip_end`); o nome "LegatIA Design" vai no título da janela (`windows.rs::title_of`), no `.exe` (`build.rs`) e nos diálogos
+  do framework (`framework.rs::host`); `channel::name()` continua "FigCraft" porque o eframe usa esse nome para a pasta de dados.
+  `render::nodes_into_skipping` (Demonstrar) ganhou os parâmetros novos deles (`Live`, `masking`).
+- **Arquivos legíveis pelas versões antigas.** Desde a 0.20 o FigCraft grava camadas de instância e vetores repetidos num formato compacto
+  que a 0.19 e a 0.17 não abrem. `crates/format/src/compact/encode.rs::READABLE_BY_OLDER` mantém a gravação no formato antigo (a leitura do
+  novo funciona). Desligar só quando o time inteiro estiver na 0.21 ou mais nova.
+- **Testes (20/12/2026):** craft-update 109, format 943 e render 403 passam. Em `figcraft-ui-egui`, 2.680 passam e 73 falham; com `app.rs`,
+  `toolbar.rs`, `theme.rs`, `mirror_tests.rs` e `panels/layers.rs` do original, 70 das 73 passam (cor, medidas, orbe e Ctrl+L nossos). As
+  ferramentas, as buscas, o quadro, o orbe e a aba Agente foram conferidos no app pelo canal de controle, com `FIGCRAFT_CONFIG_DIR` separado.
+- **Conhecido:** a preferência "cor de destaque" aparece, mas `legatia::tokens` mantém o azul; o rodapé da aba Agente sobrepõe dois textos em
+  português na largura mínima; textos novos da 0.21 ainda em inglês.
+
 ## Regras para mexer aqui
 
 - Personalização nova vai em `legatia.rs` sempre que der; no código do FigCraft, só a linha que chama ela.

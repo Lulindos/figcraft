@@ -1,10 +1,12 @@
+use rustls::ServerConfig;
+
 use super::backend::Backend;
 use super::conn::{Shared, accept};
-use super::limits::{PerAddress, loopback};
+use super::limits::PerAddress;
 use super::queue::{Blocks, HubIn, InFlight};
 use super::{
     Arc, AtomicBool, AtomicUsize, ClientMsg, Duration, HashMap, Hub, Inbox, Instant, JoinHandle, MAX_NAME, NetLimits, Ordering, Presence, Readers,
-    Room, Sender, Server, SocketAddr, TcpListener, TcpStream, channel, io,
+    Room, Sender, Server, SocketAddr, TcpListener, channel, io,
 };
 
 /// The person hosting an app session: in the file's session without a socket.
@@ -43,11 +45,20 @@ pub struct Hosting {
 impl Hosting {
     /// Serve `backend`'s files on `listener`.
     pub fn serve<B: Backend>(listener: TcpListener, backend: B, limits: NetLimits) -> io::Result<Hosting> {
-        Self::start(listener, backend, limits, None)
+        Self::start(listener, backend, limits, None, None)
     }
 
-    pub(crate) fn start<B: Backend>(listener: TcpListener, backend: B, limits: NetLimits, local: Option<Local>) -> io::Result<Hosting> {
+    /// Serve on `listener`, with the hosting person in it (`local`), over TLS with `tls` when
+    /// given (every connection must speak it).
+    pub(crate) fn start<B: Backend>(
+        listener: TcpListener,
+        backend: B,
+        limits: NetLimits,
+        local: Option<Local>,
+        tls: Option<Arc<ServerConfig>>,
+    ) -> io::Result<Hosting> {
         let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
         let in_flight = InFlight(Arc::default());
         let mut hub = Hub {
             backend,
@@ -70,12 +81,15 @@ impl Hosting {
         let hub_thread = spawn("live-hub", move || hub.run(&hub_rx))?;
         let shared = Shared {
             per_address: PerAddress::default(),
+            handshaking: PerAddress::default(),
             queued: Arc::default(),
             in_flight: in_flight.clone(),
             blocks: Blocks::default(),
             reading: Arc::default(),
             readers: Readers::default(),
+            tls,
         };
+        let shared_tls = shared.tls.is_some();
         let queued = shared.queued.clone();
         let blocks = shared.blocks.clone();
         let reading = shared.reading.clone();
@@ -91,7 +105,7 @@ impl Hosting {
                 return Err(e);
             }
         };
-        log::info!("live session: listening on {addr}");
+        log::info!("live session: listening on {addr}{}", if shared_tls { " (TLS)" } else { "" });
         Ok(Hosting {
             addr,
             hub: hub_tx,
@@ -169,15 +183,8 @@ impl Hosting {
         if let Some(t) = self.hub_thread.take() {
             let _ = t.join();
         }
-        // The accept loop checks the flag after each connection: wake it with one.
-        let wake = if self.addr.ip().is_unspecified() { SocketAddr::new(loopback(self.addr), self.addr.port()) } else { self.addr };
-        let woke = TcpStream::connect_timeout(&wake, Duration::from_secs(1)).is_ok();
         if let Some(t) = self.accept_thread.take() {
-            if woke {
-                let _ = t.join();
-            } else {
-                log::warn!("live session: couldn't wake the accept loop; it ends with the next connection");
-            }
+            let _ = t.join();
         }
         // Readers end once their writers have closed the sockets.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -200,5 +207,110 @@ pub(super) struct Open(pub(super) Arc<AtomicUsize>);
 impl Drop for Open {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::{Admission, Closing};
+
+    struct Noop;
+
+    impl Backend for Noop {
+        fn admit(&mut self, _file: &str, _token: &str) -> Result<Admission, String> {
+            Err("no".into())
+        }
+
+        fn open(&mut self, _file: &str) -> Result<Server, String> {
+            Err("no".into())
+        }
+
+        fn closing(&self) -> Closing {
+            Closing::Ended
+        }
+    }
+
+    /// Stopping a wildcard (`0.0.0.0`) host must return even when another listener already holds
+    /// `127.0.0.1` on the same port (allowed on BSD/macOS under `SO_REUSEADDR`), and must not
+    /// connect to that loopback listener.
+    #[test]
+    fn stopping_a_wildcard_host_returns_when_loopback_shares_the_port() {
+        let shadow = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = shadow.local_addr().unwrap().port();
+        let (wildcard, shadowed) = match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => (l, true),
+            Err(_) if !cfg!(any(target_os = "freebsd", target_os = "macos")) => (TcpListener::bind("0.0.0.0:0").unwrap(), false),
+            Err(e) => panic!("expected BSD dual-bind on 0.0.0.0:{port} alongside 127.0.0.1:{port}: {e}"),
+        };
+        let mut hosting = Hosting::serve(wildcard, Noop, NetLimits::default()).unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            hosting.stop();
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(3)).is_ok(), "Hosting::stop() hung with a loopback listener on port {port}");
+        if shadowed {
+            shadow.set_nonblocking(true).unwrap();
+            assert!(
+                shadow.accept().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock),
+                "Hosting::stop() must not poke another listener on 127.0.0.1:{port}"
+            );
+        }
+    }
+
+    /// Wait until `f` holds (at most 10 s).
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A client that connects directly may have only its address's share of connections in their
+    /// handshakes: past it, a further connection is closed at once, while most connections are free.
+    #[test]
+    fn unfinished_handshakes_count_against_their_address() {
+        use figcraft_collab::Client;
+        use figcraft_collab::message::{self, ServerMsg};
+        use std::io::Read;
+        use std::net::TcpStream;
+        use tungstenite::{Bytes, Message};
+
+        let limits = NetLimits { max_per_address: 2, max_connections: 16, hello_timeout: Duration::from_secs(30), ..NetLimits::default() };
+        let mut hosting = Hosting::serve(TcpListener::bind("127.0.0.1:0").unwrap(), Noop, limits).unwrap();
+        let addr = hosting.addr();
+        // The address's share of connections, none of which ever starts a handshake.
+        let mut idle: Vec<TcpStream> = (0..limits.max_per_address).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        until("the idle connections", || hosting.connections() == limits.max_per_address);
+        assert!(hosting.connections() < limits.max_connections);
+        let mut more = TcpStream::connect(addr).unwrap();
+        // Far shorter than the hello's deadline: the server closes it instead of waiting for a handshake.
+        more.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let read = more.read(&mut [0u8; 1]);
+        assert!(
+            matches!(read, Ok(0)) || read.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset),
+            "a connection past its address's share was kept open: {read:?}"
+        );
+        // An idle connection goes and its count with it: the next client finishes its handshake and
+        // the backend answers its hello.
+        drop(idle.pop());
+        until("the closed connection to go", || hosting.connections() < limits.max_per_address);
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut ws = tungstenite::client::client(format!("ws://{addr}/"), s).unwrap().0;
+        ws.send(Message::Binary(Bytes::from(message::encode(&Client::hello("0123456789abcdef", "t", "x", "")).unwrap()))).unwrap();
+        let mut refused = None;
+        while let Ok(m) = ws.read() {
+            if let Message::Binary(b) = m
+                && let Ok(ServerMsg::Refused { reason }) = message::decode(&b, 64 << 20)
+            {
+                refused = Some(reason);
+            }
+        }
+        assert_eq!(refused.as_deref(), Some("no"), "the backend, not the address's share, answered the hello");
+        drop((ws, idle));
+        hosting.stop();
     }
 }

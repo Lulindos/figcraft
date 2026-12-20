@@ -414,12 +414,13 @@ fn a_highlighted_row_whose_paint_an_undo_took_away_goes() {
 fn a_click_beside_the_rows_controls_highlights_it_too() {
     let (mut u, _, _, _) = setup();
     // The row's grip, left of the swatch, highlights it (`click_row`); so does the gap between its
-    // colour field and its visibility button (the grid's 8 pt gutter, 60 pt from the row's right).
+    // colour field and its first button (the grid's 8 pt gutter, 88 pt from a fill row's right:
+    // hide from exports, visibility and remove).
     click_row(&mut u, "FF0000");
     let row = u.app.ui.property_row.as_ref().and_then(|h| h.rect).expect("the highlighted row was drawn");
     key(&mut u, egui::Key::Escape);
     assert!(u.app.ui.property_row.is_none());
-    click(&mut u, pos2(row.max.x - 64.0, row.center().y));
+    click(&mut u, pos2(row.max.x - 92.0, row.center().y));
     assert_eq!(u.app.ui.property_row.as_ref().map(|h| (h.kind, h.index)), Some((PropertyKind::Fill, 0)));
 }
 
@@ -489,9 +490,10 @@ fn a_property_copied_in_one_window_pastes_in_another_and_the_highlight_stays_in_
     s.execute("file.new", &json!({"name": "B"})).unwrap();
     let b = rect(&mut s, 0.0, "#00FF00");
     let clip = Rc::new(RefCell::new(None));
-    let ctx = egui::Context::default();
+    let ctx = crate::framework::headless_context();
     ctx.set_embed_viewports(false);
     let mut app = crate::FigApp::new(s, Box::new(Clip(clip.clone())));
+    app.before_input(&ctx);
     ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
     // File A goes to a window of its own; the main window shows B.
     let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 0})).unwrap()["window"].as_u64().unwrap();

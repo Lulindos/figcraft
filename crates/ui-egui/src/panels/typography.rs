@@ -10,7 +10,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::{
     DecorationLength, Document, LeadingTrim, LetterSpacing, LineHeight, ListStyle, NodeId, NodeKind, TextAlignH, TextAlignV, TextAutoResize,
-    TextCase, TextData, TextDecoration, TextDirection, TextStyle, VariableType, trim_num,
+    TextCase, TextData, TextDecoration, TextDirection, TextStyle, VariableType, WordBreak, trim_num,
 };
 use serde_json::{Value, json};
 
@@ -28,7 +28,7 @@ mod picker;
 mod spacing;
 
 use fields::{font_rows, paragraph_rows};
-pub(crate) use picker::font_picker;
+pub(crate) use picker::{font_picker, installed_font_picker};
 pub(crate) use spacing::{letter_spacing_of, line_height_of, parse_letter_spacing, parse_line_height};
 
 /// Font sizes offered by the size dropdown.
@@ -49,6 +49,53 @@ const FEATURES: [(&str, &str, bool); 12] = [
     ("ss05", tr_noop("Stylistic set 5"), false),
     ("smcp", tr_noop("Small capitals"), false),
 ];
+
+/// Further features Details lists only where the fonts have them (see [`more_features`]): (tags
+/// one toggle sets together, label, on by default in fonts).
+const MORE_FEATURES: [(&[&str], &str, bool); 9] = [
+    (&["kern"], tr_noop("Kerning"), true),
+    (&["cpsp"], tr_noop("Capital spacing"), false),
+    // Small capitals for the lower case and from the capitals: every letter.
+    (&["smcp", "c2sc"], tr_noop("All small caps"), false),
+    (&["onum"], tr_noop("Old-style figures"), false),
+    (&["lnum"], tr_noop("Lining figures"), false),
+    (&["pnum"], tr_noop("Proportional figures"), false),
+    (&["dlig"], tr_noop("Discretionary ligatures"), false),
+    (&["swsh"], tr_noop("Swashes"), false),
+    (&["ordn"], tr_noop("Ordinals"), false),
+];
+
+/// Every (family, style) any run of the text layers `ids` uses, once each. `text.setFeatures`
+/// changes whole layers, so a feature is offered only when all of these fonts have it, even while
+/// a range is selected.
+fn layer_fonts(doc: &Document, ids: &[NodeId]) -> Vec<(String, String)> {
+    let mut fonts: Vec<_> = ids
+        .iter()
+        .filter_map(|id| doc.node(*id)?.kind.text())
+        .flat_map(|t| t.spans().into_iter().map(|(_, _, s)| (s.font_family.clone(), s.font_style.clone())))
+        .collect();
+    fonts.sort_unstable();
+    fonts.dedup();
+    fonts
+}
+
+/// One Details toggle: the tags it sets together, its label, and whether fonts apply it by default.
+type FeatureRow = (Vec<String>, String, bool);
+
+/// The Details rows after [`FEATURES`] whose tags all pass `offered`: [`MORE_FEATURES`], then
+/// stylistic sets 6–20 and character variants 1–99.
+fn more_features(offered: impl Fn(&str) -> bool) -> Vec<FeatureRow> {
+    let fixed = MORE_FEATURES
+        .iter()
+        .filter(|f| f.0.iter().all(|t| offered(t)))
+        .map(|&(tags, label, on)| (tags.iter().map(|t| (*t).to_owned()).collect(), tr(label).to_owned(), on));
+    let numbered = [("ss", 6..=20u8, tr_noop("Stylistic set {n}")), ("cv", 1..=99, tr_noop("Character variant {n}"))]
+        .into_iter()
+        .flat_map(|(prefix, range, label)| range.map(move |n| (format!("{prefix}{n:02}"), n, label)))
+        .filter(|(tag, ..)| offered(tag))
+        .map(|(tag, n, label)| (vec![tag], trf(label, &[("n", &n)]), false));
+    fixed.chain(numbered).collect()
+}
 
 /// Shown for differing values (translated where shown: `tr(MIXED)`).
 const MIXED: &str = tr_noop("Mixed");
@@ -210,7 +257,7 @@ pub(crate) fn field_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui, f
 #[cfg(test)]
 mod variable_tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
-    use figcraft_doc::WrapStyle;
+    use figcraft_doc::{TextPosition, WrapStyle};
     use figcraft_engine::Session;
 
     use super::*;
@@ -432,7 +479,8 @@ mod variable_tests {
 
     #[test]
     fn details_position_sets_superscript_subscript_or_neither() {
-        // #2338: Type settings ▸ Details ▸ Position, for the selected layer.
+        // #2338: Type settings ▸ Details ▸ Position, for the selected layer, then for the selected
+        // chars while editing.
         let mut p = settings_panel();
         // The tab is a clickable label: its text is the node's value.
         let tab = p.nodes.iter().find(|n| n.value() == Some("Details") || n.label() == Some("Details")).expect("the Details tab");
@@ -443,18 +491,62 @@ mod variable_tests {
             let toggled = |l: &str| p.nodes.iter().find(|n| n.label() == Some(l)).and_then(|n| n.toggled());
             ["None", "Superscript", "Subscript"].into_iter().filter(|l| toggled(l) == Some(egui::accesskit::Toggled::True)).collect::<Vec<_>>()
         };
-        let feats = |p: &Panel| {
-            let t = p.app.session.doc().unwrap().node(p.text).unwrap().kind.text().unwrap().features.clone();
-            (t.get("sups").copied(), t.get("subs").copied())
+        let positions = |p: &Panel| {
+            let t = p.app.session.doc().unwrap().node(p.text).unwrap().kind.text().unwrap().clone();
+            t.spans().into_iter().map(|(a, b, st)| (a, b, t.position_of(st))).collect::<Vec<_>>()
         };
         assert_eq!(on(&p), ["None"]);
-        for (label, want) in [("Superscript", (Some(true), None)), ("Subscript", (None, Some(true))), ("None", (None, None))] {
+        for (label, want) in [("Superscript", TextPosition::Superscript), ("Subscript", TextPosition::Subscript), ("None", TextPosition::None)] {
             let at = node_center(&p, label);
             p.click(at);
             p.frame(vec![]);
-            assert_eq!(feats(&p), want, "{label}");
+            assert_eq!(positions(&p), [(0, 7, want)], "{label}");
             assert_eq!(on(&p), [label]);
         }
+        // While editing, the selected chars ("two") and nothing else.
+        figcraft_engine::textedit::begin(&mut p.app.session, p.text, Some(4), false).unwrap();
+        figcraft_engine::textedit::set_caret(&mut p.app.session, 7, true).unwrap();
+        p.frame(vec![]);
+        let at = node_center(&p, "Superscript");
+        p.click(at);
+        assert_eq!(positions(&p), [(0, 4, TextPosition::None), (4, 7, TextPosition::Superscript)]);
+        assert_eq!(on(&p), ["Superscript"], "the control shows the selected chars' position");
+        figcraft_engine::textedit::set_caret(&mut p.app.session, 0, false).unwrap();
+        figcraft_engine::textedit::set_caret(&mut p.app.session, 7, true).unwrap();
+        p.frame(vec![]);
+        assert!(on(&p).is_empty(), "chars that differ: {:?}", on(&p));
         assert!(p.app.ui.last_error.is_none(), "{:?}", p.app.ui.last_error);
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn further_features_list_only_what_the_font_has() {
+        let tags = |has: &[&str]| more_features(|tag| has.contains(&tag)).into_iter().map(|r| r.0.join(" ")).collect::<Vec<_>>();
+        assert_eq!(tags(&["onum", "ss12", "cv07"]), ["onum", "ss12", "cv07"]);
+        // All small caps needs both of its features.
+        assert!(tags(&["c2sc"]).is_empty());
+        assert_eq!(tags(&["smcp", "c2sc"]), ["smcp c2sc"]);
+        let rows = more_features(|tag| tag == "ss12");
+        assert!(rows.iter().all(|r| !r.1.contains('{')), "numbered labels are filled in: {rows:?}");
+    }
+
+    /// Features change whole layers: the fonts that decide what is offered are every run's of every
+    /// selected layer, whatever range is selected, and follow a font change.
+    #[test]
+    fn offered_features_come_from_every_run_of_the_layers() {
+        let mut s = figcraft_engine::Session::new();
+        let id = |v: Value| NodeId(v["id"].as_u64().unwrap());
+        let mixed = id(s.execute("text.create", &json!({"text": "Hello world", "props": {"fontFamily": "Face A"}})).unwrap());
+        s.execute("text.style", &json!({"id": mixed.0, "start": 0, "end": 5, "fontFamily": "Face B"})).unwrap();
+        let other = id(s.execute("text.create", &json!({"text": "Other", "props": {"fontFamily": "Face C"}})).unwrap());
+        let families = |s: &figcraft_engine::Session, ids: &[NodeId]| layer_fonts(s.doc().unwrap(), ids).into_iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(families(&s, &[mixed]), ["Face A", "Face B"]);
+        assert_eq!(families(&s, &[mixed, other]), ["Face A", "Face B", "Face C"]);
+        s.execute("node.set", &json!({"ids": [other.0], "props": {"fontFamily": "Face D"}})).unwrap();
+        assert_eq!(families(&s, &[other]), ["Face D"], "a font change replaces the font offered from");
     }
 }
